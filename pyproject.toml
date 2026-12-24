@@ -1,0 +1,34 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agentexplain"
+dynamic = ["version"]
+description = "Local-first cost profiler for AI coding agents, starting with Claude Code."
+readme = "README.md"
+requires-python = ">=3.10"
+# FSL-1.1-ALv2 is a recent SPDX addition that older build tools reject,
+# so use the LicenseRef form, which they all accept.
+license = "LicenseRef-FSL-1.1-ALv2"
+license-files = ["LICENSE"]
+authors = [{ name = "junaremova" }]
+classifiers = [
+    "Development Status :: 2 - Pre-Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+]
+
+[project.scripts]
+agentexplain = "agentexplain.cli:main"
+
+[tool.hatch.version]
+path = "src/agentexplain/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agentexplain"]
+
+# Explicit list, so stray local files never end up in a published sdist.
+[tool.hatch.build.targets.sdist]
+only-include = ["src/agentexplain", "README.md", "LICENSE", "pyproject.toml"]
