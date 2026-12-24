@@ -8,7 +8,7 @@ Pre-alpha. The profiler is not built yet; this release only provides a placehold
 
 ## Links
 
-- Repository: https://github.com/junaremova/agentexplain (placeholder, not live yet)
+- Repository: https://github.com/junaremova/agentexplain
 
 ## License
 
