@@ -7,8 +7,6 @@ use serde_json::{Map, Value};
 
 use crate::claude_code;
 
-const HIDDEN_NAME: &str = "(name hidden)";
-
 /// The shape of one log.
 #[derive(Default)]
 pub struct Shape {
@@ -82,12 +80,7 @@ fn add_record(shape: &mut Shape, record: &Map<String, Value>) {
 
 fn add_object(fields: &mut Fields, object_path: &str, object: &Map<String, Value>) {
     for (name, value) in object {
-        if claude_code::has_fixed_names(object_path) && looks_like_a_field_name(name) {
-            add_value(fields, &join(object_path, name), value);
-        } else {
-            // Stop here: anything deeper could be private too.
-            count(fields, &join(object_path, HIDDEN_NAME), value);
-        }
+        add_value(fields, &join(object_path, name), value);
     }
 }
 
@@ -116,11 +109,6 @@ fn join(object_path: &str, name: &str) -> String {
     } else {
         format!("{object_path}.{name}")
     }
-}
-
-fn looks_like_a_field_name(name: &str) -> bool {
-    name.chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 fn type_name(value: &Value) -> &'static str {

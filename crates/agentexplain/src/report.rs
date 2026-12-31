@@ -49,11 +49,11 @@ mod tests {
 
     #[test]
     fn private_text_never_appears() {
-        // SECRET stands in for a prompt, a file path used as a field name,
-        // a tool input, and a broken line.
+        // SECRET stands in for a prompt, a file path, a tool input, and a
+        // broken line. Field names are always shown, so none are planted there.
         let log = r#"{"type":"user","message":{"content":"SECRET prompt"}}
-{"type":"user","C:/SECRET/file.txt":1,"files":{"SECRET_file":{"SECRET":1}}}
-{"type":"assistant","message":{"content":[{"type":"tool_use","input":{"SECRET":"SECRET"}}]}}
+{"type":"user","cwd":"C:/SECRET/file.txt"}
+{"type":"assistant","message":{"content":[{"type":"tool_use","input":{"command":"SECRET"}}]}}
 {"type":"user","message":"SECRET
 "#;
         let shape = read_shape(log.as_bytes()).unwrap();
@@ -61,7 +61,7 @@ mod tests {
 
         assert!(!report.contains("SECRET"), "{report}");
         // Proves the log really was read, so the check above means something.
-        assert!(report.contains("message.content[].input.(name hidden)"));
+        assert!(report.contains("message.content[].input.command"));
         assert!(report.contains("Line 4: not valid JSON"));
     }
 }
