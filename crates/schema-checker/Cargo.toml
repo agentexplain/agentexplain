@@ -1,0 +1,9 @@
+[package]
+name = "schema-checker"
+version = "0.1.0"
+edition = "2024"
+description = "Reads the shape of an AI coding agent's session log without exposing its contents."
+publish = false
+
+[dependencies]
+serde_json = "1"

@@ -33,3 +33,5 @@ htmlcov/
 
 # Personal notes and scratch files
 /local/
+# Rust
+/target/
