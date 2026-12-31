@@ -1,0 +1,30 @@
+{
+  "concepts": {
+    "response": {
+      "definition": "One answer from a model. A log can save it as several records.",
+      "properties": {
+        "id": "Identifies the response. Records with the same id belong to the same response."
+      }
+    },
+    "model": {
+      "definition": "The AI model that wrote a response.",
+      "properties": {
+        "name": "The model's name, which decides the price of its tokens."
+      }
+    },
+    "token_usage": {
+      "definition": "The tokens counted for one response, split by how they are priced.",
+      "properties": {
+        "input": "Tokens sent to the model that were neither read from nor written to the cache.",
+        "output": "Tokens the model wrote.",
+        "cache_read": "Tokens read from the cache.",
+        "cache_write_5m": "Tokens saved to the cache for 5 minutes.",
+        "cache_write_1h": "Tokens saved to the cache for 1 hour."
+      }
+    }
+  },
+  "relationships": [
+    { "from": "response", "relation": "written_by", "to": "model", "count": "exactly one" },
+    { "from": "response", "relation": "has", "to": "token_usage", "count": "exactly one" }
+  ]
+}

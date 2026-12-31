@@ -1,0 +1,16 @@
+{
+  "metrics": {
+    "session_cost": {
+      "definition": "What a session cost in US dollars. Each response is counted once, and each kind of token is multiplied by its model's price.",
+      "needs": [
+        "response.id",
+        "model.name",
+        "token_usage.input",
+        "token_usage.output",
+        "token_usage.cache_read",
+        "token_usage.cache_write_5m",
+        "token_usage.cache_write_1h"
+      ]
+    }
+  }
+}
