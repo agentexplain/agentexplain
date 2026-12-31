@@ -1,0 +1,10 @@
+[package]
+name = "agentexplain"
+version = "0.1.0"
+edition = "2024"
+description = "Local-first cost profiler for AI coding agents, starting with Claude Code."
+publish = false
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+schema-checker = { path = "../schema-checker" }
