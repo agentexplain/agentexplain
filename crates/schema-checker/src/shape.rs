@@ -1,4 +1,4 @@
-//! Reads a log one line at a time and counts what it is made of.
+//! Counts what a log is made of: its record types, fields and value types.
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead};
@@ -6,6 +6,9 @@ use std::io::{self, BufRead};
 use serde_json::{Map, Value};
 
 use crate::claude_code;
+use crate::lines::{Line, read_lines};
+use crate::names::Names;
+use crate::versions::Versions;
 
 /// The shape of one log.
 #[derive(Default)]
@@ -20,7 +23,7 @@ pub struct Shape {
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub struct GroupKey {
     pub record_type: Option<String>,
-    pub version: Option<String>,
+    pub versions: Versions,
 }
 
 #[derive(Default)]
@@ -38,60 +41,63 @@ pub struct UnreadableLine {
     pub problem: &'static str,
 }
 
-/// Fails only if the file itself can't be read. A bad line is noted, and
-/// reading continues.
-pub fn read_shape(log: impl BufRead) -> io::Result<Shape> {
+/// `versions` comes from `read_versions` on the same log. Fails only if the
+/// file itself can't be read. A bad line is noted, and reading continues.
+pub fn read_shape(log: impl BufRead, versions: &[Versions], names: &Names) -> io::Result<Shape> {
     let mut shape = Shape::default();
-    for line in log.split(b'\n') {
-        let line = line?;
+    read_lines(log, |line| {
+        // A log still being written can have grown since its versions were
+        // read. New lines come from the latest version.
+        let line_versions = versions.get(shape.line_count).or(versions.last());
         shape.line_count += 1;
-        if !line.trim_ascii().is_empty() {
-            add_line(&mut shape, &line);
+        match line {
+            Line::Record(record) => {
+                let line_versions = line_versions.cloned().unwrap_or_default();
+                add_record(&mut shape, &record, line_versions, names);
+            }
+            Line::Unreadable(problem) => shape.unreadable_lines.push(UnreadableLine {
+                line_number: shape.line_count,
+                problem,
+            }),
+            Line::Blank => {}
         }
-    }
+    })?;
     Ok(shape)
 }
 
-fn add_line(shape: &mut Shape, line: &[u8]) {
-    // The parser's own error is dropped because it can quote the line.
-    let problem = match serde_json::from_slice(line) {
-        Ok(Value::Object(record)) => {
-            add_record(shape, &record);
-            return;
-        }
-        Ok(_) => "not a JSON object",
-        Err(_) => "not valid JSON",
-    };
-    shape.unreadable_lines.push(UnreadableLine {
-        line_number: shape.line_count,
-        problem,
-    });
-}
-
-fn add_record(shape: &mut Shape, record: &Map<String, Value>) {
+fn add_record(shape: &mut Shape, record: &Map<String, Value>, versions: Versions, names: &Names) {
     let key = GroupKey {
         record_type: claude_code::record_type(record),
-        version: claude_code::version(record),
+        versions,
     };
     let group = shape.groups.entry(key).or_default();
     group.record_count += 1;
-    add_object(&mut group.fields, "", record);
+    add_object(&mut group.fields, "", record, names);
 }
 
-fn add_object(fields: &mut Fields, object_path: &str, object: &Map<String, Value>) {
+fn add_object(fields: &mut Fields, path: &str, object: &Map<String, Value>, names: &Names) {
     for (name, value) in object {
-        add_value(fields, &join(object_path, name), value);
+        match names {
+            Names::Grouped(_) if claude_code::holds_tool_settings(path) => {
+                // Stop here: anything deeper belongs to the tool as well.
+                count(fields, &join(path, "*"), value);
+            }
+            Names::Grouped(places) if places.contains(path) => {
+                add_value(fields, &join(path, "*"), value, names);
+            }
+            _ => add_value(fields, &join(path, name), value, names),
+        }
     }
 }
 
-fn add_value(fields: &mut Fields, path: &str, value: &Value) {
+fn add_value(fields: &mut Fields, path: &str, value: &Value, names: &Names) {
     count(fields, path, value);
     match value {
-        Value::Object(object) => add_object(fields, path, object),
+        Value::Object(object) => add_object(fields, path, object, names),
         Value::Array(items) => {
             let item_path = format!("{path}[]");
             for item in items {
-                add_value(fields, &item_path, item);
+                add_value(fields, &item_path, item, names);
             }
         }
         _ => {}
@@ -103,7 +109,7 @@ fn count(fields: &mut Fields, path: &str, value: &Value) {
     *types.entry(type_name(value)).or_default() += 1;
 }
 
-fn join(object_path: &str, name: &str) -> String {
+pub fn join(object_path: &str, name: &str) -> String {
     if object_path.is_empty() {
         name.to_string()
     } else {

@@ -1,6 +1,7 @@
 //! Turns results into the text that gets printed.
 
 use schema_checker::shape::{Group, GroupKey, Shape};
+use schema_checker::versions::label;
 
 pub fn shape_report(shape: &Shape) -> String {
     let mut report = String::new();
@@ -24,9 +25,33 @@ pub fn shape_report(shape: &Shape) -> String {
     report
 }
 
+pub fn draft_report(shapes: &[Shape], changes: &[String]) -> String {
+    let mut records = 0;
+    let mut unreadable = 0;
+    for shape in shapes {
+        unreadable += shape.unreadable_lines.len();
+        for group in shape.groups.values() {
+            records += group.record_count;
+        }
+    }
+    let mut report = format!("Read {} logs, {records} records\n", shapes.len());
+    if unreadable > 0 {
+        report.push_str(&format!("Skipped {unreadable} unreadable lines\n"));
+    }
+    if changes.is_empty() {
+        report.push_str("No changes to the schema\n");
+    } else {
+        report.push_str(&format!("{} changes to the schema:\n", changes.len()));
+    }
+    for change in changes {
+        report.push_str(&format!("  {change}\n"));
+    }
+    report
+}
+
 fn group_report(key: &GroupKey, group: &Group) -> String {
     let record_type = key.record_type.as_deref().unwrap_or("(no type)");
-    let version = key.version.as_deref().unwrap_or("unknown");
+    let version = label(&key.versions);
     let mut report = format!(
         "{record_type}, version {version}: {} records\n",
         group.record_count
@@ -45,6 +70,11 @@ fn group_report(key: &GroupKey, group: &Group) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    use schema_checker::draft::{describe_changes, draft_schema};
+    use schema_checker::names::{Names, find_data_names};
+    use schema_checker::schema;
     use schema_checker::shape::read_shape;
 
     #[test]
@@ -56,12 +86,43 @@ mod tests {
 {"type":"assistant","message":{"content":[{"type":"tool_use","input":{"command":"SECRET"}}]}}
 {"type":"user","message":"SECRET
 "#;
-        let shape = read_shape(log.as_bytes()).unwrap();
+        let shape = read_shape(log.as_bytes(), &[], &Names::AsWritten).unwrap();
         let report = shape_report(&shape);
 
         assert!(!report.contains("SECRET"), "{report}");
         // Proves the log really was read, so the check above means something.
         assert!(report.contains("message.content[].input.command"));
         assert!(report.contains("Line 4: not valid JSON"));
+    }
+
+    #[test]
+    fn a_draft_lists_new_keys_and_leaves_out_file_names() {
+        let log = r#"{"type":"assistant","version":"9.0.0","message":{"usage":{"input_tokens":1,"new_tokens":2}}}
+{"type":"file-history-snapshot","brandNew":{"SECRET.md":{"size":1},"SECRET":{"size":2}}}"#;
+        let approved = schema::claude_code().unwrap();
+        let mut places = BTreeSet::new();
+        find_data_names(log.as_bytes(), &mut places).unwrap();
+        let versions = vec![vec!["9.0.0".to_string()]];
+        let shape = read_shape(log.as_bytes(), &versions, &Names::Grouped(places)).unwrap();
+
+        let draft = draft_schema(&approved, &[shape]);
+        let changes = describe_changes(&approved, &draft).join("\n");
+        let text = schema::to_text(&draft);
+
+        assert!(changes.contains("new key: assistant message.usage.new_tokens (number)"));
+        assert!(changes.contains("new key: file-history-snapshot brandNew.*.size (number)"));
+        assert!(!text.contains("SECRET") && !changes.contains("SECRET"));
+    }
+
+    #[test]
+    fn writing_the_approved_schema_gives_back_the_same_file() {
+        let approved = schema::claude_code().unwrap();
+        let file = include_str!("../../schema-checker/definitions/claude-code/log-schema.json");
+        let written = schema::to_text(&approved);
+
+        for (written, original) in written.lines().zip(file.lines()) {
+            assert_eq!(written, original);
+        }
+        assert_eq!(written.lines().count(), file.lines().count());
     }
 }
