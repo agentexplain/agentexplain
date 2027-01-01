@@ -51,6 +51,7 @@ LEFT JOIN dim_session s  ON s.session_key = f.session_key;
 CREATE VIEW key_status AS
 SELECT a.agent_name, t.record_type, k.key_path, k.value_type,
        CASE k.in_schema WHEN 1 THEN 'yes' ELSE 'no' END AS in_schema,
+       k.approval_type, k.approved_at,
        COUNT(*) AS logs, SUM(f.times_found) AS times_found
 FROM (
     SELECT key_id, agent_log_key, SUM(times_added) AS times_found
@@ -61,4 +62,5 @@ FROM (
 JOIN dim_key k         ON k.key_id = f.key_id
 JOIN dim_record_type t ON t.record_type_key = k.record_type_key
 JOIN dim_agent a       ON a.agent_key = t.agent_key
-GROUP BY a.agent_name, t.record_type, k.key_path, k.value_type, k.in_schema;
+GROUP BY a.agent_name, t.record_type, k.key_path, k.value_type, k.in_schema,
+         k.approval_type, k.approved_at;
