@@ -1,10 +1,13 @@
--- One view for each fact table, with names in place of keys, for people to read.
+-- Views show names in place of keys, for people to read. They hold no data, so
+-- all of them are replaced whenever the tables change.
 
+DROP VIEW IF EXISTS runs;
 CREATE VIEW runs AS
 SELECT r.run_id, r.started_at, c.command_name, c.app_version, c.build, r.duration_ms
 FROM fact_run r
 JOIN dim_command c ON c.command_key = r.command_key;
 
+DROP VIEW IF EXISTS run_steps;
 CREATE VIEW run_steps AS
 SELECT r.run_id, r.started_at, r.command_name, r.app_version, r.build,
        s.step_name, f.duration_ms
@@ -12,6 +15,7 @@ FROM fact_run_step f
 JOIN runs r     ON r.run_id = f.run_id
 JOIN dim_step s ON s.step_key = f.step_key;
 
+DROP VIEW IF EXISTS logs_read;
 CREATE VIEW logs_read AS
 SELECT r.run_id, r.started_at, r.command_name, a.agent_name, s.agent_session_id,
        l.file_name, l.file_path, f.lines_read, f.file_size_bytes, f.file_modified_at,
@@ -22,6 +26,7 @@ JOIN dim_agent_log l    ON l.agent_log_key = f.agent_log_key
 JOIN dim_agent a        ON a.agent_key = l.agent_key
 LEFT JOIN dim_session s ON s.session_key = f.session_key;
 
+DROP VIEW IF EXISTS records_checked;
 CREATE VIEW records_checked AS
 SELECT r.run_id, r.started_at, r.command_name, a.agent_name, s.agent_session_id,
        l.file_name, v.agent_version, t.record_type, f.records_added
@@ -33,6 +38,7 @@ JOIN dim_agent_version v ON v.agent_version_key = f.agent_version_key
 JOIN dim_record_type t   ON t.record_type_key = f.record_type_key
 LEFT JOIN dim_session s  ON s.session_key = f.session_key;
 
+DROP VIEW IF EXISTS keys_found;
 CREATE VIEW keys_found AS
 SELECT r.run_id, r.started_at, r.command_name, a.agent_name, s.agent_session_id,
        l.file_name, v.agent_version, t.record_type, k.key_path, k.value_type,
@@ -48,6 +54,7 @@ LEFT JOIN dim_session s  ON s.session_key = f.session_key;
 
 -- One row for each key and type of value: how often it was found, in how many
 -- logs, and whether the approved schema has it.
+DROP VIEW IF EXISTS key_status;
 CREATE VIEW key_status AS
 SELECT a.agent_name, t.record_type, k.key_path, k.value_type,
        CASE k.in_schema WHEN 1 THEN 'yes' ELSE 'no' END AS in_schema,
