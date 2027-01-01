@@ -3,6 +3,8 @@
 use schema_checker::shape::{Group, GroupKey, Shape};
 use schema_checker::versions::label;
 
+use crate::reading::Reading;
+
 pub fn shape_report(shape: &Shape) -> String {
     let mut report = String::new();
     if shape.groups.is_empty() {
@@ -25,16 +27,19 @@ pub fn shape_report(shape: &Shape) -> String {
     report
 }
 
-pub fn draft_report(shapes: &[Shape], changes: &[String]) -> String {
-    let mut records = 0;
-    let mut unreadable = 0;
-    for shape in shapes {
-        unreadable += shape.unreadable_lines.len();
-        for group in shape.groups.values() {
-            records += group.record_count;
-        }
+/// `read` is what was read in this run, and `skipped` is how many logs weren't.
+pub fn draft_report(read: &[&Reading], skipped: usize, changes: &[String]) -> String {
+    let records: usize = read.iter().map(|log| log.raw.record_count()).sum();
+    let unreadable: usize = read.iter().map(|log| log.raw.unreadable_count()).sum();
+    let continued = read.iter().filter(|log| log.place.from > 0).count();
+
+    let mut report = format!("Read {} logs, {records} records\n", read.len());
+    if continued > 0 {
+        report.push_str(&format!("Read only the new part of {continued} logs\n"));
     }
-    let mut report = format!("Read {} logs, {records} records\n", shapes.len());
+    if skipped > 0 {
+        report.push_str(&format!("Skipped {skipped} logs that haven't changed\n"));
+    }
     if unreadable > 0 {
         report.push_str(&format!("Skipped {unreadable} unreadable lines\n"));
     }
@@ -75,7 +80,7 @@ mod tests {
     use schema_checker::draft::{describe_changes, draft_schema};
     use schema_checker::names::{Names, find_data_names};
     use schema_checker::schema;
-    use schema_checker::shape::read_shape;
+    use schema_checker::shape::read_log;
 
     #[test]
     fn private_text_never_appears() {
@@ -86,7 +91,7 @@ mod tests {
 {"type":"assistant","message":{"content":[{"type":"tool_use","input":{"command":"SECRET"}}]}}
 {"type":"user","message":"SECRET
 "#;
-        let shape = read_shape(log.as_bytes(), &[], &Names::AsWritten).unwrap();
+        let shape = read_log(log.as_bytes()).unwrap().shape(&Names::AsWritten);
         let report = shape_report(&shape);
 
         assert!(!report.contains("SECRET"), "{report}");
@@ -101,9 +106,9 @@ mod tests {
 {"type":"file-history-snapshot","brandNew":{"SECRET.md":{"size":1},"SECRET":{"size":2}}}"#;
         let approved = schema::claude_code().unwrap();
         let mut places = BTreeSet::new();
-        find_data_names(log.as_bytes(), &mut places).unwrap();
-        let versions = vec![vec!["9.0.0".to_string()]];
-        let shape = read_shape(log.as_bytes(), &versions, &Names::Grouped(places)).unwrap();
+        let raw = read_log(log.as_bytes()).unwrap();
+        find_data_names(&[&raw], &mut places);
+        let shape = raw.shape(&Names::Grouped(places));
 
         let draft = draft_schema(&approved, &[shape]);
         let changes = describe_changes(&approved, &draft).join("\n");

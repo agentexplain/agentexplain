@@ -11,11 +11,14 @@ pub enum Line {
     Unreadable(&'static str),
 }
 
-/// Calls `handle` once for each line. Fails only if the file itself can't be
-/// read.
-pub fn read_lines(log: impl BufRead, mut handle: impl FnMut(Line)) -> io::Result<()> {
+/// Calls `handle` once for each line, with the byte where the line starts.
+/// Fails only if the file itself can't be read.
+pub fn read_lines(log: impl BufRead, mut handle: impl FnMut(Line, u64)) -> io::Result<()> {
+    let mut start = 0;
     for line in log.split(b'\n') {
-        handle(parse(&line?));
+        let line = line?;
+        handle(parse(&line), start);
+        start += line.len() as u64 + 1;
     }
     Ok(())
 }
