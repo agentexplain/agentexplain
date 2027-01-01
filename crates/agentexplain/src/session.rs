@@ -164,6 +164,15 @@ fn set_prompt(log: &mut LogUsage, prompt: Option<usize>) {
 }
 
 impl LogUsage {
+    /// When the first prompt was sent, or the first response was asked for.
+    pub fn started_at(&self) -> Option<u64> {
+        let prompts = self.prompts.iter().map(|prompt| prompt.sent_at);
+        let responses = self.responses.values();
+        prompts
+            .chain(responses.filter_map(|response| response.requested_at))
+            .min()
+    }
+
     pub fn has(&self, problem: Problem) -> bool {
         self.problems.values().any(|found| *found == problem)
     }

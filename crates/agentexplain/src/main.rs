@@ -4,6 +4,7 @@ mod analyze;
 mod claude_code;
 mod cost_report;
 mod cost_store;
+mod folder_report;
 mod known_keys;
 mod pricing;
 mod reading;
@@ -23,6 +24,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use cost_report::Extras;
+use folder_report::{Session, folder_report};
 use reading::{Reading, SavedLog, WaitingLog, read_all, read_together};
 use report::DraftRun;
 use schema_checker::draft::{approved_data_names, describe_changes, draft_schema};
@@ -30,6 +32,7 @@ use schema_checker::names::{Names, find_data_names};
 use schema_checker::schema::{self, Schema};
 use schema_checker::semantic;
 use schema_checker::shape::{RawShape, Shape};
+use session::LogUsage;
 use store::{Approved, Costs, FileDetails, LogRead, Store};
 use timing::Timing;
 
@@ -53,14 +56,14 @@ enum Command {
         /// The session log to read (a .jsonl file)
         path: PathBuf,
     },
-    /// Show what a session would have cost at API rates, and how long its responses took
+    /// Show what a session, or every session in a folder, would have cost at API rates
     Analyze {
-        /// The session to read (a .jsonl file)
+        /// The session to read (a .jsonl file), or a folder of them
         path: PathBuf,
-        /// Also list every prompt, with its time and cost
+        /// Also list every prompt, with its time and cost. Only for one session
         #[arg(long)]
         details: bool,
-        /// Also compare with the cost and time Claude Code saved, where it saved them
+        /// Also compare with the cost and time Claude Code saved. Only for one session
         #[arg(long)]
         compare: bool,
         /// Read everything again, even what hasn't changed
@@ -145,15 +148,29 @@ fn show_cost(
     let inputs = semantic::claude_code(&claude_code::METRICS)?;
     // The full path, so a log is recognized however it was typed.
     let path = fs::canonicalize(path)?;
-    let subagents = claude_code::subagent_folder(&path);
-    let mut paths = vec![path];
-    if subagents.is_dir() {
-        paths.extend(find_logs(&subagents)?);
+    let is_folder = path.is_dir();
+    if is_folder && (extras.details || extras.compare) {
+        return Err("--details and --compare need one session, not a folder".into());
     }
+    let session_paths = if is_folder {
+        find_logs(&path)?
+    } else {
+        vec![path]
+    };
     let mut files = Vec::new();
-    for path in paths {
-        let file = FileDetails::of(&path)?;
-        files.push((path, file));
+    // How many files each session has: its own, and those of its subagents.
+    let mut file_counts = Vec::new();
+    for path in session_paths {
+        let subagents = claude_code::subagent_folder(&path);
+        let mut paths = vec![path];
+        if subagents.is_dir() {
+            paths.extend(find_logs(&subagents)?);
+        }
+        file_counts.push(paths.len());
+        for path in paths {
+            let file = FileDetails::of(&path)?;
+            files.push((path, file));
+        }
     }
     timing.end_step("get ready");
 
@@ -165,23 +182,30 @@ fn show_cost(
     let read_all = |position| reread || (extras.compare && position == 0);
     let mut logs = analyze::get_usage(files, saved, &inputs, read_all)?;
     let mut usages = Vec::new();
-    for (position, log) in logs.iter_mut().enumerate() {
-        if position > 0 {
+    for log in &mut logs {
+        if claude_code::is_subagent(&log.path) {
             log.usage.started_by = claude_code::started_by(&log.path);
         }
         prices.price(&mut log.usage);
         usages.push(std::mem::take(&mut log.usage));
     }
-    session::link_subagents(&mut usages);
+    let mut rest = usages.as_mut_slice();
+    for count in &file_counts {
+        let (session, others) = rest.split_at_mut(*count);
+        session::link_subagents(session);
+        rest = others;
+    }
     timing.end_step("read the logs");
 
-    let prompts = usages[0].prompts.iter();
-    let sent_at: Vec<u64> = prompts.map(|prompt| prompt.sent_at).collect();
-    let sent = times::local_times(&sent_at)?;
-    print!(
-        "{}",
+    let text = if is_folder {
+        folder_report(&by_start(&usages, &file_counts)?, &prices)
+    } else {
+        let prompts = usages[0].prompts.iter();
+        let sent_at: Vec<u64> = prompts.map(|prompt| prompt.sent_at).collect();
+        let sent = times::local_times(&sent_at)?;
         cost_report::cost_report(&usages, &sent, &prices, extras)
-    );
+    };
+    print!("{text}");
     timing.end_step("print the report");
 
     for (log, usage) in logs.iter_mut().zip(usages) {
@@ -221,6 +245,29 @@ fn show_cost(
         Some(&costs),
         timing,
     )
+}
+
+/// The sessions, oldest first. Any without a known start come last.
+fn by_start<'a>(
+    usages: &'a [LogUsage],
+    file_counts: &[usize],
+) -> Result<Vec<Session<'a>>, Box<dyn Error>> {
+    let mut sessions = Vec::new();
+    let mut rest = usages;
+    for count in file_counts {
+        let (logs, others) = rest.split_at(*count);
+        sessions.push((logs[0].started_at(), logs));
+        rest = others;
+    }
+    sessions.sort_by_key(|(start, _)| start.unwrap_or(u64::MAX));
+    let starts: Vec<u64> = sessions.iter().filter_map(|(start, _)| *start).collect();
+    let mut started = times::local_times(&starts)?.into_iter();
+    let mut listed = Vec::new();
+    for (start, logs) in sessions {
+        let started = start.and_then(|_| started.next());
+        listed.push(Session { logs, started });
+    }
+    Ok(listed)
 }
 
 fn show_draft(

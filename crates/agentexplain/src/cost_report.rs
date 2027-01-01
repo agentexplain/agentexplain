@@ -22,12 +22,7 @@ pub fn cost_report(
     prices: &PriceList,
     extras: &Extras,
 ) -> String {
-    // By ID across all the logs, so a response found in two is still counted once.
-    let mut by_id: BTreeMap<&String, &Response> = BTreeMap::new();
-    for log in logs {
-        by_id.extend(&log.responses);
-    }
-    let responses: Vec<&Response> = by_id.into_values().collect();
+    let responses = unique_responses(logs);
     let is_incomplete = logs.iter().any(|log| log.has(Problem::Incomplete));
 
     let mut report = String::new();
@@ -65,6 +60,15 @@ pub fn cost_report(
     }
     report.push_str(&unreadable_parts(logs));
     report
+}
+
+/// By ID across all the logs, so a response found in two is still counted once.
+pub fn unique_responses<'a>(logs: impl IntoIterator<Item = &'a LogUsage>) -> Vec<&'a Response> {
+    let mut by_id: BTreeMap<&String, &Response> = BTreeMap::new();
+    for log in logs {
+        by_id.extend(&log.responses);
+    }
+    by_id.into_values().collect()
 }
 
 fn prompt_totals(
@@ -262,7 +266,7 @@ fn unreadable_parts(logs: &[LogUsage]) -> String {
 }
 
 /// Usually one date. There are more if prices changed during the session.
-fn price_dates(responses: &[&Response]) -> String {
+pub fn price_dates(responses: &[&Response]) -> String {
     let costs = responses
         .iter()
         .filter_map(|response| response.cost.as_ref());
@@ -304,7 +308,7 @@ fn row(model: &str, total: &Totals) -> String {
     columns(model, &responses, &total.tokens, &time_text(total), &cost)
 }
 
-fn time_text(total: &Totals) -> String {
+pub fn time_text(total: &Totals) -> String {
     if total.untimed > 0 {
         "unknown".to_string()
     } else {
@@ -324,7 +328,7 @@ fn tool_text(tools: &ToolTime) -> String {
     }
 }
 
-fn cost_text(total: &Totals) -> String {
+pub fn cost_text(total: &Totals) -> String {
     if total.unpriced > 0 {
         "no price".to_string()
     } else {
@@ -344,7 +348,7 @@ fn columns(name: &str, responses: &str, tokens: &Tokens, time: &str, cost: &str)
 }
 
 /// 4.2s, 3m 20s or 1h 15m.
-fn duration(milliseconds: u64) -> String {
+pub fn duration(milliseconds: u64) -> String {
     let seconds = milliseconds / 1000;
     match seconds {
         0..60 => format!("{:.1}s", milliseconds as f64 / 1000.0),
@@ -353,13 +357,13 @@ fn duration(milliseconds: u64) -> String {
     }
 }
 
-fn dollars(amount: f64) -> String {
+pub fn dollars(amount: f64) -> String {
     let sign = if amount <= -0.005 { "-" } else { "" };
     format!("{sign}${:.2}", amount.abs())
 }
 
 /// "1 response" or "2 responses".
-fn counted(count: usize, one: &str, many: &str) -> String {
+pub fn counted(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
 }
 
