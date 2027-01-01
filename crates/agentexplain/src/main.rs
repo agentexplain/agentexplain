@@ -10,6 +10,7 @@ mod session;
 mod store;
 mod timeline;
 mod timing;
+mod updates;
 
 use std::error::Error;
 use std::fs::{self, File};

@@ -15,12 +15,18 @@ use schema_checker::versions::label;
 
 use crate::reading::{Place, SavedLog};
 use crate::timing::Timing;
+use crate::updates::{Design, bring_up_to_date};
 
-/// Goes up by one each time the tables change.
-const DATABASE_VERSION: i64 = 1;
-
-const CREATE_TABLES: &str = include_str!("../database/tables.sql");
-const CREATE_VIEWS: &str = include_str!("../database/views.sql");
+/// To change the tables, edit the files in `tables`, and add a script to
+/// `tables/updates` that makes the same change to an existing database.
+const DESIGN: Design = Design {
+    tables: &[
+        include_str!("../database/tables/core.sql"),
+        include_str!("../database/tables/schema.sql"),
+    ],
+    updates: &[],
+    views: include_str!("../database/views.sql"),
+};
 
 /// The schema a run compared its logs with. `now` has more in it than `before`
 /// if the run approved changes.
@@ -99,17 +105,7 @@ impl Store {
 
     fn prepare(mut connection: Connection, path: PathBuf) -> Result<Store, Box<dyn Error>> {
         connection.pragma_update(None, "foreign_keys", true)?;
-        let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version > DATABASE_VERSION {
-            return Err("the database is from a newer version of agentexplain".into());
-        }
-        if version == 0 {
-            let transaction = connection.transaction()?;
-            transaction.execute_batch(CREATE_TABLES)?;
-            transaction.execute_batch(CREATE_VIEWS)?;
-            transaction.pragma_update(None, "user_version", DATABASE_VERSION)?;
-            transaction.commit()?;
-        }
+        bring_up_to_date(&mut connection, &path, &DESIGN)?;
         Ok(Store { connection, path })
     }
 
@@ -724,6 +720,49 @@ mod tests {
         let mut query = store.connection.prepare(query).unwrap();
         let rows = query.query_map([], |row| row.get(0)).unwrap();
         rows.map(|line| line.unwrap()).collect()
+    }
+
+    /// Every change to the tables is written twice: in `tables` for a new
+    /// database, and in `updates` for an existing one. This fails if they differ.
+    #[test]
+    fn an_updated_database_ends_up_the_same_as_a_new_one() {
+        let start = include_str!("../database/for-tests/first-version.sql");
+        let old = Connection::open_in_memory().unwrap();
+        for script in [start].iter().chain(DESIGN.updates).chain([&DESIGN.views]) {
+            old.execute_batch(script).unwrap();
+        }
+        let new = Store::prepare(Connection::open_in_memory().unwrap(), PathBuf::new()).unwrap();
+
+        let (old, new) = (description(&old), description(&new.connection));
+        assert!(new.len() > 100, "{new:?}");
+        assert_eq!(old, new);
+    }
+
+    /// Every table and view, with its columns, references and unique columns.
+    /// The order of the columns is left out, because an update can only add to
+    /// the end, and our code always names the columns it wants.
+    fn description(connection: &Connection) -> BTreeSet<String> {
+        let parts = [
+            "SELECT m.type, m.name, c.name, c.type, c.\"notnull\", c.dflt_value, c.pk
+             FROM sqlite_master m, pragma_table_info(m.name) c WHERE m.type IN ('table', 'view')",
+            "SELECT 'reference', m.name, r.\"from\", r.\"table\", r.\"to\", NULL, NULL
+             FROM sqlite_master m, pragma_foreign_key_list(m.name) r WHERE m.type = 'table'",
+            "SELECT 'index', m.name, group_concat(c.name ORDER BY c.seqno), i.\"unique\", NULL, NULL, NULL
+             FROM sqlite_master m, pragma_index_list(m.name) i, pragma_index_info(i.name) c
+             WHERE m.type = 'table' GROUP BY m.name, i.name",
+        ];
+        let mut found = BTreeSet::new();
+        for part in parts {
+            let mut query = connection.prepare(part).unwrap();
+            let mut rows = query.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                let values: Vec<String> = (0..7)
+                    .map(|column| format!("{:?}", row.get_ref(column).unwrap()))
+                    .collect();
+                found.insert(values.join(" "));
+            }
+        }
+        found
     }
 
     #[test]
