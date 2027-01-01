@@ -30,11 +30,13 @@ CREATE TABLE dim_session (
     UNIQUE (agent_key, agent_session_id)
 );
 
+-- is_subagent is 1 if the log belongs to a helper that the agent started.
 CREATE TABLE dim_agent_log (
     agent_log_key  INTEGER PRIMARY KEY,
     agent_key      INTEGER NOT NULL REFERENCES dim_agent (agent_key),
     file_name      TEXT NOT NULL,
     file_path      TEXT NOT NULL,
+    is_subagent    INTEGER NOT NULL DEFAULT 0 CHECK (is_subagent IN (0, 1)),
     UNIQUE (agent_key, file_path)
 );
 

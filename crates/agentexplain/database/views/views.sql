@@ -71,3 +71,37 @@ JOIN dim_record_type t ON t.record_type_key = k.record_type_key
 JOIN dim_agent a       ON a.agent_key = t.agent_key
 GROUP BY a.agent_name, t.record_type, k.key_path, k.value_type, k.in_schema,
          k.approval_type, k.approved_at;
+
+DROP VIEW IF EXISTS responses;
+CREATE VIEW responses AS
+SELECT f.response_key, a.agent_name, s.agent_session_id, p.prompt_number, l.is_subagent,
+       m.model_name, v.agent_version, f.requested_at, f.ended_at,
+       f.input_tokens, f.output_tokens, f.cache_read_tokens, f.cache_write_5m_tokens,
+       f.cache_write_1h_tokens, f.web_searches, f.is_fast_mode, f.is_us_only,
+       f.cost_usd, c.checked_on AS prices_checked_on, f.run_id
+FROM fact_response f
+JOIN dim_session s       ON s.session_key = f.session_key
+JOIN dim_agent a         ON a.agent_key = s.agent_key
+JOIN dim_agent_log l     ON l.agent_log_key = f.agent_log_key
+JOIN dim_agent_version v ON v.agent_version_key = f.agent_version_key
+JOIN dim_model m         ON m.model_key = f.model_key
+JOIN dim_price_list c    ON c.price_list_key = f.price_list_key
+LEFT JOIN dim_prompt p   ON p.prompt_key = f.prompt_key;
+
+DROP VIEW IF EXISTS tool_calls;
+CREATE VIEW tool_calls AS
+SELECT f.tool_call_key, a.agent_name, s.agent_session_id, p.prompt_number, l.is_subagent,
+       f.ready_at, f.started_at, f.ended_at, f.run_id
+FROM fact_tool_call f
+JOIN dim_session s     ON s.session_key = f.session_key
+JOIN dim_agent a       ON a.agent_key = s.agent_key
+JOIN dim_agent_log l   ON l.agent_log_key = f.agent_log_key
+LEFT JOIN dim_prompt p ON p.prompt_key = f.prompt_key;
+
+DROP VIEW IF EXISTS log_problems;
+CREATE VIEW log_problems AS
+SELECT f.log_problem_key, a.agent_name, l.file_name, l.file_path, f.line_number, f.problem,
+       f.run_id
+FROM fact_log_problem f
+JOIN dim_agent_log l ON l.agent_log_key = f.agent_log_key
+JOIN dim_agent a     ON a.agent_key = l.agent_key;

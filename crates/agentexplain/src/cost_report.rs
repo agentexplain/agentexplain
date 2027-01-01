@@ -4,8 +4,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::pricing::PriceList;
-use crate::session::{AgentFigure, LogUsage, Prompt, Response, Tokens, Totals};
+use crate::pricing::{PriceList, totals_by};
+use crate::session::{AgentFigure, LogUsage, Problem, Prompt, Response, Tokens, Totals};
 use crate::timeline::{Timeline, ToolTime, timeline};
 
 /// What to show besides the session's totals.
@@ -28,7 +28,7 @@ pub fn cost_report(
         by_id.extend(&log.responses);
     }
     let responses: Vec<&Response> = by_id.into_values().collect();
-    let is_incomplete = logs.iter().any(|log| log.incomplete_rows > 0);
+    let is_incomplete = logs.iter().any(|log| log.has(Problem::Incomplete));
 
     let mut report = String::new();
     if is_incomplete {
@@ -47,7 +47,6 @@ pub fn cost_report(
                 &logs[0].prompts,
                 sent,
                 &timeline,
-                prices,
             ));
         }
         report.push_str(&session_totals(&responses, logs, &timeline, prices));
@@ -57,7 +56,7 @@ pub fn cost_report(
         if extras.compare {
             report.push_str(
                 &match logs.first().and_then(|log| log.agent_figure.as_ref()) {
-                    Some(figure) => comparison(&responses, figure, prices),
+                    Some(figure) => comparison(&responses, figure),
                     None => "\nClaude Code saved no cost for this session to compare with.\n"
                         .to_string(),
                 },
@@ -73,9 +72,8 @@ fn prompt_totals(
     prompts: &[Prompt],
     sent: &[String],
     timeline: &Timeline,
-    prices: &PriceList,
 ) -> String {
-    let totals = prices.totals_by(responses.iter().copied(), |response| response.prompt);
+    let totals = totals_by(responses.iter().copied(), |response| response.prompt);
     let line = |number: &str, sent: &str, tools: Option<&ToolTime>, total: &Totals| {
         format!(
             "{number:<8}{sent:<28}{:>10}{:>10}{:>18}{:>10}\n",
@@ -136,11 +134,11 @@ fn session_totals(
     timeline: &Timeline,
     prices: &PriceList,
 ) -> String {
-    let models = prices.totals_by(responses.iter().copied(), |response| {
+    let models = totals_by(responses.iter().copied(), |response| {
         response.model.as_str()
     });
     let total = total(&models);
-    let lost = lost_lines(logs) > 0;
+    let lost = logs.iter().any(|log| log.has(Problem::Unreadable));
     let at_least = |is_partial| if is_partial { "at least " } else { "" };
     let mut report = format!(
         "Cost: {}{}, what this session would have cost at API rates\n\
@@ -189,7 +187,8 @@ fn session_totals(
     report.push_str(&format!(
         "Cost: on a plan, it isn't what you paid. Prices are from {}, checked {}.\n\
          Time: responses that ran at the same time are each counted in full.\n",
-        prices.source, prices.checked_on
+        prices.source,
+        price_dates(responses)
     ));
     if timeline.tools.untimed > 0 {
         report.push_str(&format!(
@@ -205,12 +204,12 @@ fn session_totals(
 
 /// Compares only the responses the agent's figure covers. Comparing it with the
 /// whole session would show a difference that isn't there.
-fn comparison(responses: &[&Response], figure: &AgentFigure, prices: &PriceList) -> String {
+fn comparison(responses: &[&Response], figure: &AgentFigure) -> String {
     let covered = responses
         .iter()
         .copied()
         .filter(|response| figure.covers(response));
-    let models = prices.totals_by(covered, |response| response.model.as_str());
+    let models = totals_by(covered, |response| response.model.as_str());
     let ours = total(&models);
 
     let mut report = format!(
@@ -250,27 +249,25 @@ fn comparison(responses: &[&Response], figure: &AgentFigure, prices: &PriceList)
 
 /// Doesn't say which lines, because the person can't do anything about them.
 fn unreadable_parts(logs: &[LogUsage]) -> String {
-    let all: usize = logs.iter().map(|log| log.unreadable_lines.len()).sum();
-    let lost = lost_lines(logs);
     let mut report = String::new();
-    if lost > 0 {
+    if logs.iter().any(|log| log.has(Problem::Unreadable)) {
         report.push_str(
             "Part of this session couldn't be read, so the cost and time may be too low.\n",
         );
     }
-    if all > lost {
+    if logs.iter().any(|log| log.has(Problem::Unfinished)) {
         report.push_str("The newest part is still being saved, so it isn't included yet.\n");
     }
     report
 }
 
-/// Unreadable lines that may hide a response. The last line of a log doesn't count.
-fn lost_lines(logs: &[LogUsage]) -> usize {
-    let lost = |log: &LogUsage| {
-        let lines = log.unreadable_lines.iter();
-        lines.filter(|line| **line != log.line_count).count()
-    };
-    logs.iter().map(lost).sum()
+/// Usually one date. There are more if prices changed during the session.
+fn price_dates(responses: &[&Response]) -> String {
+    let costs = responses
+        .iter()
+        .filter_map(|response| response.cost.as_ref());
+    let dates: BTreeSet<&str> = costs.map(|cost| cost.prices_checked_on.as_str()).collect();
+    dates.into_iter().collect::<Vec<_>>().join(" and ")
 }
 
 fn total(models: &BTreeMap<&str, Totals>) -> Totals {
@@ -423,11 +420,15 @@ mod tests {
             subagent.started_by = Some("toolu_1".to_string());
         }
         link_subagents(&mut logs);
+        let prices = anthropic().unwrap();
+        for log in &mut logs {
+            prices.price(log);
+        }
         let prompts = logs[0].prompts.iter();
         let sent: Vec<String> = prompts
             .map(|prompt| format!("at {}", prompt.sent_at))
             .collect();
-        let report = cost_report(&logs, &sent, &anthropic().unwrap(), extras);
+        let report = cost_report(&logs, &sent, &prices, extras);
         // How it works isn't something to show the person.
         assert!(!report.to_lowercase().contains("log"), "{report}");
         report

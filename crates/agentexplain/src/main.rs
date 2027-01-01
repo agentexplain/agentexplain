@@ -1,33 +1,36 @@
 //! The `agentexplain` command.
 
+mod analyze;
 mod claude_code;
 mod cost_report;
-mod local_time;
+mod cost_store;
+mod known_keys;
 mod pricing;
 mod reading;
 mod report;
 mod session;
 mod store;
 mod timeline;
+mod times;
 mod timing;
 mod updates;
 
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use cost_report::Extras;
-use reading::{HashingReader, Reading, SavedLog, WaitingLog, read_all, read_together};
+use reading::{Reading, SavedLog, WaitingLog, read_all, read_together};
 use report::DraftRun;
 use schema_checker::draft::{approved_data_names, describe_changes, draft_schema};
 use schema_checker::names::{Names, find_data_names};
 use schema_checker::schema::{self, Schema};
 use schema_checker::semantic;
 use schema_checker::shape::{RawShape, Shape};
-use store::{Approved, FileDetails, LogRead, Store};
+use store::{Approved, Costs, FileDetails, LogRead, Store};
 use timing::Timing;
 
 /// Where the approved schema is in the source code.
@@ -60,6 +63,9 @@ enum Command {
         /// Also compare with the cost and time Claude Code saved, where it saved them
         #[arg(long)]
         compare: bool,
+        /// Read everything again, even what hasn't changed
+        #[arg(long)]
+        reread: bool,
     },
     /// Compare a folder of logs with the approved schema and draft an update
     DraftSchema {
@@ -95,7 +101,8 @@ fn main() -> ExitCode {
             path,
             details,
             compare,
-        } => show_cost(&path, &Extras { details, compare }, timing),
+            reread,
+        } => show_cost(&path, &Extras { details, compare }, reread, timing),
         Command::DraftSchema { folder, options } => show_draft(&folder, &options, timing),
     };
     match result {
@@ -119,68 +126,101 @@ fn show_shape(path: &Path, mut timing: Timing) -> Result<(), Box<dyn Error>> {
     let log = LogRead {
         agent: AGENT,
         path: &fs::canonicalize(path)?,
+        is_subagent: claude_code::is_subagent(&fs::canonicalize(path)?),
         file: &file,
         shape: &shape,
         lines_read: reading.raw.line_count(),
         place: &reading.place,
     };
-    save_run(&mut Store::open()?, "shape", &[log], None, timing)
+    save_run(&mut Store::open()?, "shape", &[log], None, None, timing)
 }
 
-fn show_cost(path: &Path, extras: &Extras, mut timing: Timing) -> Result<(), Box<dyn Error>> {
+fn show_cost(
+    path: &Path,
+    extras: &Extras,
+    reread: bool,
+    mut timing: Timing,
+) -> Result<(), Box<dyn Error>> {
     let prices = pricing::anthropic()?;
     let inputs = semantic::claude_code(&claude_code::METRICS)?;
+    // The full path, so a log is recognized however it was typed.
     let path = fs::canonicalize(path)?;
     let subagents = claude_code::subagent_folder(&path);
-    let mut logs = vec![path];
+    let mut paths = vec![path];
     if subagents.is_dir() {
-        logs.extend(find_logs(&subagents)?);
+        paths.extend(find_logs(&subagents)?);
+    }
+    let mut files = Vec::new();
+    for path in paths {
+        let file = FileDetails::of(&path)?;
+        files.push((path, file));
     }
     timing.end_step("get ready");
 
+    let mut store = Store::open()?;
+    let saved = store.saved_usage(AGENT, &files)?;
+    timing.end_step("look up saved logs");
+
+    // Claude Code's own figures aren't saved, and are only in the first log.
+    let read_all = |position| reread || (extras.compare && position == 0);
+    let mut logs = analyze::get_usage(files, saved, &inputs, read_all)?;
     let mut usages = Vec::new();
-    let mut details = Vec::new();
-    for (position, path) in logs.iter().enumerate() {
-        let file = FileDetails::of(path)?;
-        let mut log = HashingReader::new(File::open(path)?);
-        let mut usage = claude_code::read_usage(BufReader::new(&mut log), &inputs)?;
+    for (position, log) in logs.iter_mut().enumerate() {
         if position > 0 {
-            usage.started_by = claude_code::started_by(path);
+            log.usage.started_by = claude_code::started_by(&log.path);
         }
-        // The database keeps which log was read, but no keys or costs from it.
-        let shape = Shape {
-            session_id: usage.session_id.clone(),
-            ..Shape::default()
-        };
-        details.push((file, shape, log.place(0, None)));
-        usages.push(usage);
+        prices.price(&mut log.usage);
+        usages.push(std::mem::take(&mut log.usage));
     }
     session::link_subagents(&mut usages);
     timing.end_step("read the logs");
-    let sent_at: Vec<u64> = usages[0]
-        .prompts
-        .iter()
-        .map(|prompt| prompt.sent_at)
-        .collect();
-    let sent = local_time::local_times(&sent_at)?;
+
+    let prompts = usages[0].prompts.iter();
+    let sent_at: Vec<u64> = prompts.map(|prompt| prompt.sent_at).collect();
+    let sent = times::local_times(&sent_at)?;
     print!(
         "{}",
         cost_report::cost_report(&usages, &sent, &prices, extras)
     );
     timing.end_step("print the report");
 
-    let mut logs_read = Vec::new();
-    for ((path, usage), (file, shape, place)) in logs.iter().zip(&usages).zip(&details) {
-        logs_read.push(LogRead {
-            agent: AGENT,
-            path,
-            file,
-            shape,
-            lines_read: usage.line_count,
-            place,
-        });
+    for (log, usage) in logs.iter_mut().zip(usages) {
+        log.usage = usage;
     }
-    save_run(&mut Store::open()?, "analyze", &logs_read, None, timing)
+    // The database keeps which log was read, but no keys found in it.
+    let shapes: Vec<Shape> = logs
+        .iter()
+        .map(|log| Shape {
+            session_id: log.usage.session_id.clone(),
+            ..Shape::default()
+        })
+        .collect();
+    let mut logs_read = Vec::new();
+    for (log, shape) in logs.iter().zip(&shapes) {
+        if let Some(reading) = &log.reading {
+            logs_read.push(LogRead {
+                agent: AGENT,
+                path: &log.path,
+                is_subagent: claude_code::is_subagent(&log.path),
+                file: &log.file,
+                shape,
+                lines_read: reading.lines_read,
+                place: &reading.place,
+            });
+        }
+    }
+    let costs = Costs {
+        logs: &logs,
+        provider: &prices.provider,
+    };
+    save_run(
+        &mut store,
+        "analyze",
+        &logs_read,
+        None,
+        Some(&costs),
+        timing,
+    )
 }
 
 fn show_draft(
@@ -227,6 +267,7 @@ fn show_draft(
             logs_read.push(LogRead {
                 agent: &approved.agent,
                 path,
+                is_subagent: claude_code::is_subagent(path),
                 file,
                 shape,
                 lines_read: reading.raw.line_count(),
@@ -269,6 +310,7 @@ fn show_draft(
             before: &approved,
             now: now_approved,
         }),
+        None,
         timing,
     )
 }
@@ -378,10 +420,11 @@ fn save_run(
     command: &str,
     logs: &[LogRead],
     approved: Option<&Approved>,
+    costs: Option<&Costs>,
     mut timing: Timing,
 ) -> Result<(), Box<dyn Error>> {
     let is_first = store.has_no_runs()?;
-    let run_id = store.save(command, timing.started_at, logs, approved)?;
+    let run_id = store.save(command, timing.started_at, logs, approved, costs)?;
     timing.end_step("save to database");
     store.save_timing(run_id, &timing)?;
     if is_first {

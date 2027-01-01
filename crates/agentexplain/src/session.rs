@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 /// Tokens by how they are priced.
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tokens {
     pub input: u64,
     pub output: u64,
@@ -27,7 +27,16 @@ impl Tokens {
     }
 }
 
+/// What something would have cost at API rates, and which prices that is from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cost {
+    /// Empty if there was no price for it.
+    pub dollars: Option<f64>,
+    pub prices_checked_on: String,
+}
+
 /// One answer from a model.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Response {
     pub model: String,
     pub tokens: Tokens,
@@ -40,9 +49,22 @@ pub struct Response {
     pub ended_at: Option<u64>,
     /// The prompt it answers, by its place in the session, starting at 0.
     pub prompt: Option<usize>,
+    /// The version of the agent that saved it.
+    pub agent_version: Option<String>,
+    /// Empty until it has been worked out.
+    pub cost: Option<Cost>,
 }
 
 impl Response {
+    /// Whether both would cost the same at the same prices.
+    pub fn used_the_same_as(&self, other: &Response) -> bool {
+        self.model == other.model
+            && self.tokens == other.tokens
+            && self.is_fast_mode == other.is_fast_mode
+            && self.is_us_only == other.is_us_only
+            && self.web_searches == other.web_searches
+    }
+
     pub fn milliseconds(&self) -> Option<u64> {
         self.ended_at?.checked_sub(self.requested_at?)
     }
@@ -62,18 +84,17 @@ pub struct Totals {
 }
 
 /// Something the person asked for.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Prompt {
     /// In milliseconds since 1970.
     pub sent_at: u64,
-    /// When the last response or tool result before it ended, if there was one.
-    pub idle_since: Option<u64>,
     /// Whether the person stopped it. It can still have responses from before.
     pub is_canceled: bool,
 }
 
 /// A response asking for a tool to be run. Times are in milliseconds since
 /// 1970, and empty if they aren't known.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolCall {
     /// The prompt it was made for, by its place in the session.
     pub prompt: Option<usize>,
@@ -82,9 +103,19 @@ pub struct ToolCall {
     pub ended_at: Option<u64>,
 }
 
+/// Something in a log that may hide a cost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Problem {
+    Unreadable,
+    /// The last line can't be read. It may still have been being written.
+    Unfinished,
+    /// A response without something its cost depends on. It is left out.
+    Incomplete,
+}
+
 /// What one log says was used. Apart from IDs and model names, it holds no
 /// text from the log.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct LogUsage {
     pub session_id: Option<String>,
     /// Each response once, by its ID.
@@ -95,11 +126,12 @@ pub struct LogUsage {
     pub tool_calls: BTreeMap<String, ToolCall>,
     /// For a subagent's log, the tool call that started it.
     pub started_by: Option<String>,
-    /// Rows without something that cost depends on. They are left out, so a
-    /// total can't be trusted if there are any.
-    pub incomplete_rows: usize,
-    pub unreadable_lines: Vec<usize>,
+    /// By line number, counting from 1.
+    pub problems: BTreeMap<usize, Problem>,
+    /// The number of the last line read.
     pub line_count: usize,
+    /// The byte where the last prompt's line starts.
+    pub last_prompt_at: Option<u64>,
     pub agent_figure: Option<AgentFigure>,
 }
 
@@ -109,20 +141,36 @@ pub fn link_subagents(logs: &mut [LogUsage]) {
     let Some((session, subagents)) = logs.split_first_mut() else {
         return;
     };
+    // A subagent's log can be looked at alone. Then its prompts aren't here.
+    if session.prompts.is_empty() {
+        set_prompt(session, None);
+    }
     for log in subagents {
         let started_by = log.started_by.as_ref();
         let call = started_by.and_then(|id| session.tool_calls.get(id));
-        let prompt = call.and_then(|call| call.prompt);
-        for response in log.responses.values_mut() {
-            response.prompt = prompt;
-        }
-        for call in log.tool_calls.values_mut() {
-            call.prompt = prompt;
+        if let Some(call) = call {
+            set_prompt(log, call.prompt);
         }
     }
 }
 
+fn set_prompt(log: &mut LogUsage, prompt: Option<usize>) {
+    for response in log.responses.values_mut() {
+        response.prompt = prompt;
+    }
+    for call in log.tool_calls.values_mut() {
+        call.prompt = prompt;
+    }
+}
+
+impl LogUsage {
+    pub fn has(&self, problem: Problem) -> bool {
+        self.problems.values().any(|found| *found == problem)
+    }
+}
+
 /// The agent's own figures. They don't always cover the whole log.
+#[derive(Clone)]
 pub struct AgentFigure {
     pub dollars: f64,
     pub milliseconds: u64,
@@ -132,6 +180,7 @@ pub struct AgentFigure {
     pub to: u64,
 }
 
+#[derive(Clone)]
 pub struct AgentModelFigure {
     pub tokens: Tokens,
     pub dollars: f64,
