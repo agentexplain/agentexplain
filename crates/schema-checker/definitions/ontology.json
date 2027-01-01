@@ -52,7 +52,8 @@
         "output": "Tokens the model wrote.",
         "cache_read": "Tokens read from the cache.",
         "cache_write_5m": "Tokens saved to the cache for 5 minutes.",
-        "cache_write_1h": "Tokens saved to the cache for 1 hour."
+        "cache_write_1h": "Tokens saved to the cache for 1 hour.",
+        "everything": "All that the agent saved about a response's tokens. Something new in it may be a kind of token we don't count yet."
       }
     },
     "agent_figure": {

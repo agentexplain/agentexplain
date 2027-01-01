@@ -137,7 +137,8 @@ mod tests {
     use crate::store::{Costs, LogRead, Store};
 
     /// Made-up: two prompts, a response saved as two rows, a tool call whose
-    /// result comes after the next prompt, a canceled prompt, and a broken line.
+    /// result comes after the next prompt, a canceled prompt, a broken line, and
+    /// something new among the tokens.
     const LOG: &str = r#"{"type":"user","sessionId":"s","sentAtMs":1798074000000}
 {"type":"api-request","timestamp":"2026-12-24T01:00:01.000Z"}
 {"type":"assistant","version":"2.0","timestamp":"2026-12-24T01:00:02.500Z","message":{"id":"a","model":"claude-opus-5-6","content":[{"id":"t1"}],"usage":{"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":5}}}}
@@ -148,7 +149,7 @@ not JSON
 {"type":"user","timestamp":"2026-12-24T01:00:11.000Z","message":{"content":[{"tool_use_id":"t1"}]}}
 {"type":"api-request","timestamp":"2026-12-24T01:00:12.000Z"}
 {"type":"assistant","timestamp":"2026-12-24T01:00:13.000Z","message":{"id":"b","model":"claude-not-priced","content":[{"id":"t2"}],"usage":{"input_tokens":1,"output_tokens":2,"cache_read_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":5}}}}
-{"type":"assistant","timestamp":"2026-12-24T01:00:14.000Z","message":{"id":"b","model":"claude-not-priced","content":[{"id":"t3"}],"usage":{"input_tokens":1,"output_tokens":9,"cache_read_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":5}}}}
+{"type":"assistant","timestamp":"2026-12-24T01:00:14.000Z","message":{"id":"b","model":"claude-not-priced","content":[{"id":"t3"}],"usage":{"input_tokens":1,"brand_new":1,"output_tokens":9,"cache_read_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":5}}}}
 "#;
 
     /// Does what the command does: look up, read what is new, and save.
@@ -207,7 +208,7 @@ not JSON
             (everything.responses.len(), everything.prompts.len()),
             (2, 2)
         );
-        assert_eq!(everything.problems.len(), 1);
+        assert_eq!(everything.problems.len(), 2);
 
         let line_ends = LOG.match_indices('\n').map(|(end, _)| end + 1);
         let in_between = (0..LOG.len()).step_by(61);

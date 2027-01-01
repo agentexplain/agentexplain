@@ -119,6 +119,7 @@ pub fn load(
             "unreadable" => Problem::Unreadable,
             "unfinished" => Problem::Unfinished,
             "incomplete" => Problem::Incomplete,
+            "uncounted" => Problem::Uncounted,
             _ => return Err("unknown kind of problem in the database".into()),
         };
         usage.problems.insert(line, problem);
@@ -293,6 +294,7 @@ fn save_problems(
                 Problem::Unreadable => "unreadable",
                 Problem::Unfinished => "unfinished",
                 Problem::Incomplete => "incomplete",
+                Problem::Uncounted => "uncounted",
             };
             transaction.execute(
                 "INSERT INTO fact_log_problem (run_id, agent_log_key, line_number, problem)

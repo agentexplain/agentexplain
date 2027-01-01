@@ -43,6 +43,7 @@ const OUTPUT: &str = "token_usage.output";
 const CACHE_READ: &str = "token_usage.cache_read";
 const CACHE_WRITE_5M: &str = "token_usage.cache_write_5m";
 const CACHE_WRITE_1H: &str = "token_usage.cache_write_1h";
+const ALL_TOKENS: &str = "token_usage.everything";
 const FIGURE_FROM: &str = "agent_figure.counted_from";
 const FIGURE_COST: &str = "agent_figure.cost";
 const FIGURE_TIME: &str = "agent_figure.response_time";
@@ -156,6 +157,9 @@ fn continue_usage(
         } else if inputs.is_in(REQUEST_SENT_AT, record_type) {
             waiting_request = time_of(REQUEST_SENT_AT, &record, inputs);
         } else if inputs.is_in(RESPONSE_ID, record_type) {
+            if !usage.has(Problem::Uncounted) && inputs.has_new_key(ALL_TOKENS, &record) {
+                usage.problems.insert(usage.line_count, Problem::Uncounted);
+            }
             let Some((id, mut response)) = read_response(&record, inputs) else {
                 usage.problems.insert(usage.line_count, Problem::Incomplete);
                 return;
@@ -290,6 +294,7 @@ mod tests {
             CACHE_READ,
             CACHE_WRITE_5M,
             CACHE_WRITE_1H,
+            ALL_TOKENS,
             FIGURE_FROM,
             FIGURE_COST,
             FIGURE_TIME,

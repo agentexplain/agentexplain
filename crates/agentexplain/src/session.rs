@@ -1,6 +1,6 @@
 //! What was used in a session, whichever agent wrote the log.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Tokens by how they are priced.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -111,6 +111,9 @@ pub enum Problem {
     Unfinished,
     /// A response without something its cost depends on. It is left out.
     Incomplete,
+    /// A response with something new among its tokens, which may not be counted.
+    /// Only the first one in a log is noted.
+    Uncounted,
 }
 
 /// What one log says was used. Apart from IDs and model names, it holds no
@@ -173,8 +176,50 @@ impl LogUsage {
             .min()
     }
 
+    /// Prompts with no response, where the person didn't cancel. The last one
+    /// doesn't count, because its response may still be coming.
+    pub fn unanswered(&self) -> usize {
+        let answered: BTreeSet<usize> = self
+            .responses
+            .values()
+            .filter_map(|response| response.prompt)
+            .collect();
+        let before_last = self.prompts.len().saturating_sub(1);
+        let prompts = self.prompts.iter().take(before_last).enumerate();
+        prompts
+            .filter(|(position, prompt)| !prompt.is_canceled && !answered.contains(position))
+            .count()
+    }
+
     pub fn has(&self, problem: Problem) -> bool {
         self.problems.values().any(|found| *found == problem)
+    }
+}
+
+/// Why a cost may be too low, for the logs of one or more sessions.
+pub struct Doubts {
+    pub is_partly_unreadable: bool,
+    pub has_uncounted: bool,
+    pub unanswered: usize,
+}
+
+impl Doubts {
+    pub fn about<'a>(logs: impl IntoIterator<Item = &'a LogUsage>) -> Doubts {
+        let mut doubts = Doubts {
+            is_partly_unreadable: false,
+            has_uncounted: false,
+            unanswered: 0,
+        };
+        for log in logs {
+            doubts.is_partly_unreadable |= log.has(Problem::Unreadable);
+            doubts.has_uncounted |= log.has(Problem::Uncounted);
+            doubts.unanswered += log.unanswered();
+        }
+        doubts
+    }
+
+    pub fn any(&self) -> bool {
+        self.is_partly_unreadable || self.has_uncounted || self.unanswered > 0
     }
 }
 
