@@ -131,10 +131,11 @@ impl Store {
             params![command_key, unix_seconds(started_at)?,],
         )?;
         let run_id = transaction.last_insert_rowid();
+        let mut key_ids = KeyIds::new();
         for log in logs {
             let keys = save_log(&transaction, run_id, log)?;
             if approved.is_some() {
-                save_counts_added(&transaction, &keys, log.shape)?;
+                save_counts_added(&transaction, &keys, log.shape, &mut key_ids)?;
             }
         }
         if let Some(schema) = approved {
@@ -294,12 +295,18 @@ impl Store {
 /// A count for each version and each thing counted, by their keys.
 type Counts = BTreeMap<(i64, i64), i64>;
 
+/// The IDs already looked up in this run, by record type, path and value type.
+/// Most logs have the same keys, so this saves asking the database again.
+type KeyIds<'a> = BTreeMap<(i64, &'a str, &'static str), i64>;
+
 /// Which log is being saved, in which run.
 struct LogKeys {
     run: i64,
     agent: i64,
     session: Option<i64>,
     log: i64,
+    /// A new log has nothing saved yet, so there is no need to search for it.
+    is_new: bool,
 }
 
 fn save_log(
@@ -328,11 +335,17 @@ fn save_log(
         None => None,
     };
     let file_name = log.path.file_name().unwrap_or_default().to_string_lossy();
+    let path = plain_path(log.path);
+    let is_known: bool = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM dim_agent_log WHERE agent_key = ?1 AND file_path = ?2)",
+        params![agent, path],
+        |row| row.get(0),
+    )?;
     let log_key: i64 = transaction.query_row(
         "INSERT INTO dim_agent_log (agent_key, file_name, file_path) VALUES (?1, ?2, ?3)
          ON CONFLICT (agent_key, file_path) DO UPDATE SET file_path = excluded.file_path
          RETURNING agent_log_key",
-        params![agent, file_name, plain_path(log.path)],
+        params![agent, file_name, path],
         |row| row.get(0),
     )?;
 
@@ -360,14 +373,16 @@ fn save_log(
         agent,
         session,
         log: log_key,
+        is_new: !is_known,
     })
 }
 
 /// Saves how the counts for one log changed since it was last checked.
-fn save_counts_added(
+fn save_counts_added<'a>(
     transaction: &Transaction,
     keys: &LogKeys,
-    shape: &Shape,
+    shape: &'a Shape,
+    key_ids: &mut KeyIds<'a>,
 ) -> Result<(), Box<dyn Error>> {
     let mut records: Counts = BTreeMap::new();
     let mut keys_found: Counts = BTreeMap::new();
@@ -399,8 +414,16 @@ fn save_counts_added(
 
         for (path, types) in &group.fields {
             for (value_type, count) in types {
-                let key_id: i64 = add_key
-                    .query_row(params![record_type_key, path, value_type], |row| row.get(0))?;
+                let key = (record_type_key, path.as_str(), *value_type);
+                let key_id = match key_ids.get(&key) {
+                    Some(id) => *id,
+                    None => {
+                        let id =
+                            add_key.query_row(params![key.0, key.1, key.2], |row| row.get(0))?;
+                        key_ids.insert(key, id);
+                        id
+                    }
+                };
                 keys_found.insert((version_key, key_id), i64::try_from(*count)?);
             }
         }
@@ -442,11 +465,13 @@ fn save_changes(
     select_saved: &str,
     insert_change: &str,
 ) -> Result<(), Box<dyn Error>> {
-    let mut saved = transaction.prepare(select_saved)?;
-    let mut rows = saved.query([keys.log])?;
-    while let Some(row) = rows.next()? {
-        let already_saved: i64 = row.get(2)?;
-        *counts.entry((row.get(0)?, row.get(1)?)).or_default() -= already_saved;
+    if !keys.is_new {
+        let mut saved = transaction.prepare(select_saved)?;
+        let mut rows = saved.query([keys.log])?;
+        while let Some(row) = rows.next()? {
+            let already_saved: i64 = row.get(2)?;
+            *counts.entry((row.get(0)?, row.get(1)?)).or_default() -= already_saved;
+        }
     }
     let mut insert = transaction.prepare(insert_change)?;
     for ((version_key, counted_key), change) in counts {
