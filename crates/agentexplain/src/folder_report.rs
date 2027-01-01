@@ -2,10 +2,11 @@
 //! they add up to.
 
 use crate::cost_report::{
-    cost_text, counted, dollars, duration, price_dates, time_text, unique_responses,
+    MAY_HAVE_CHANGED, cost_text, counted, dollars, doubts_text, duration, price_dates, time_text,
+    unique_responses,
 };
 use crate::pricing::{PriceList, totals_by};
-use crate::session::{LogUsage, Problem, Totals};
+use crate::session::{Doubts, LogUsage, Problem, Totals};
 
 /// How much of a session's ID is shown. Claude Code names each session's file
 /// after its ID, so this is enough to find it.
@@ -23,28 +24,36 @@ pub fn folder_report(sessions: &[Session], prices: &PriceList) -> String {
     let all: Vec<&LogUsage> = sessions.iter().flat_map(|session| session.logs).collect();
     let responses = unique_responses(all.iter().copied());
     if responses.is_empty() {
-        return "No sessions with responses found\n".to_string();
+        let mut report = "No sessions with responses found\n".to_string();
+        if Doubts::about(all.iter().copied()).unanswered > 0 {
+            report.push_str(MAY_HAVE_CHANGED);
+        }
+        return report;
     }
 
     let mut report = format!(
-        "{:<10}{:<28}{:>8}{:>11}{:>10}{:>11}\n",
+        "{:<10}{:<28}{:>8}{:>11}{:>10}{:>18}\n",
         "Session", "Started", "Prompts", "Responses", "Time", "Cost"
     );
     let mut listed = 0;
     for session in sessions {
         let total = total_of(session.logs);
-        if total.responses == 0 && !is_incomplete(session.logs) {
+        let doubts = Doubts::about(session.logs);
+        let is_unknown = is_incomplete(session.logs) || total.responses == 0;
+        if is_unknown && !is_incomplete(session.logs) && doubts.unanswered == 0 {
             continue;
         }
         listed += 1;
         let id = session.logs[0].session_id.as_deref().unwrap_or("unknown");
-        let cost = if is_incomplete(session.logs) {
+        let cost = if is_unknown {
             "unknown".to_string()
+        } else if doubts.any() && total.unpriced == 0 {
+            format!("at least {}", cost_text(&total))
         } else {
             cost_text(&total)
         };
         report.push_str(&format!(
-            "{:<10}{:<28}{:>8}{:>11}{:>10}{cost:>11}\n",
+            "{:<10}{:<28}{:>8}{:>11}{:>10}{cost:>18}\n",
             id.chars().take(ID_LENGTH).collect::<String>(),
             session.started.as_deref().unwrap_or("unknown"),
             session.logs[0].prompts.len(),
@@ -57,7 +66,8 @@ pub fn folder_report(sessions: &[Session], prices: &PriceList) -> String {
         .remove(&())
         .unwrap_or_default();
     let has = |problem| all.iter().any(|log| log.has(problem));
-    let is_partial = has(Problem::Unreadable) || has(Problem::Incomplete);
+    let doubts = Doubts::about(all.iter().copied());
+    let is_partial = doubts.any() || has(Problem::Incomplete);
     let at_least = |is_partial| if is_partial { "at least " } else { "" };
     let these = if listed == 1 {
         "this session".to_string()
@@ -73,10 +83,8 @@ pub fn folder_report(sessions: &[Session], prices: &PriceList) -> String {
         duration(total.milliseconds),
     ));
     if has(Problem::Incomplete) {
-        report.push_str(
-            "Where the cost is unknown, something it depends on is missing. An update to Claude \
-             Code may have changed it.\n",
-        );
+        report.push_str("Where the cost is unknown, something it depends on is missing.\n");
+        report.push_str(MAY_HAVE_CHANGED);
     }
     if total.unpriced > 0 {
         report.push_str(&format!(
@@ -84,9 +92,7 @@ pub fn folder_report(sessions: &[Session], prices: &PriceList) -> String {
             counted(total.unpriced, "response", "responses")
         ));
     }
-    if has(Problem::Unreadable) {
-        report.push_str("Part of a session couldn't be read, so these may be too low.\n");
-    }
+    report.push_str(&doubts_text(&doubts));
     report.push_str(&format!(
         "On a plan, the cost isn't what you paid. Prices are from {}, checked {}.\n\
          To see more about one session, give its file instead of the folder.\n",

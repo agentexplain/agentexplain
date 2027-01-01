@@ -5,8 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::pricing::{PriceList, totals_by};
-use crate::session::{AgentFigure, LogUsage, Problem, Prompt, Response, Tokens, Totals};
+use crate::session::{AgentFigure, Doubts, LogUsage, Problem, Prompt, Response, Tokens, Totals};
 use crate::timeline::{Timeline, ToolTime, timeline};
+
+pub const MAY_HAVE_CHANGED: &str =
+    "An update to Claude Code may have changed something this depends on.\n";
 
 /// What to show besides the session's totals.
 pub struct Extras {
@@ -28,11 +31,14 @@ pub fn cost_report(
     let mut report = String::new();
     if is_incomplete {
         report.push_str(
-            "The cost can't be trusted, so it isn't shown. Something it depends on is missing.\n\
-             An update to Claude Code may have changed it.\n",
+            "The cost can't be trusted, so it isn't shown. Something it depends on is missing.\n",
         );
+        report.push_str(MAY_HAVE_CHANGED);
     } else if responses.is_empty() {
         report.push_str("No responses found\n");
+        if Doubts::about(logs).unanswered > 0 {
+            report.push_str(MAY_HAVE_CHANGED);
+        }
     } else {
         let timeline = timeline(logs);
         // The prompts come first, so the totals are what stays on screen.
@@ -58,7 +64,13 @@ pub fn cost_report(
             );
         }
     }
-    report.push_str(&unreadable_parts(logs));
+    // If no cost is shown, there is nothing to doubt.
+    if !is_incomplete && !responses.is_empty() {
+        report.push_str(&doubts_text(&Doubts::about(logs)));
+    }
+    if logs.iter().any(|log| log.has(Problem::Unfinished)) {
+        report.push_str("The newest part is still being saved, so it isn't included yet.\n");
+    }
     report
 }
 
@@ -142,7 +154,7 @@ fn session_totals(
         response.model.as_str()
     });
     let total = total(&models);
-    let lost = logs.iter().any(|log| log.has(Problem::Unreadable));
+    let lost = Doubts::about(logs).any();
     let at_least = |is_partial| if is_partial { "at least " } else { "" };
     let mut report = format!(
         "Cost: {}{}, what this session would have cost at API rates\n\
@@ -251,16 +263,24 @@ fn comparison(responses: &[&Response], figure: &AgentFigure) -> String {
     report
 }
 
-/// Doesn't say which lines, because the person can't do anything about them.
-fn unreadable_parts(logs: &[LogUsage]) -> String {
+/// Why the cost may be too low. Doesn't say which lines or keys, because the
+/// person can't do anything about them.
+pub fn doubts_text(doubts: &Doubts) -> String {
     let mut report = String::new();
-    if logs.iter().any(|log| log.has(Problem::Unreadable)) {
+    if doubts.is_partly_unreadable {
+        report.push_str("Part of this couldn't be read, so the cost and time may be too low.\n");
+    }
+    if doubts.has_uncounted {
         report.push_str(
-            "Part of this session couldn't be read, so the cost and time may be too low.\n",
+            "Claude Code saved something new about tokens that isn't counted yet, so the cost may \
+             be too low. An update to agentexplain may fix this.\n",
         );
     }
-    if logs.iter().any(|log| log.has(Problem::Unfinished)) {
-        report.push_str("The newest part is still being saved, so it isn't included yet.\n");
+    if doubts.unanswered > 0 {
+        report.push_str(&format!(
+            "{} got no response, and it isn't known why, so the cost may be too low.\n",
+            counted(doubts.unanswered, "prompt", "prompts")
+        ));
     }
     report
 }
@@ -538,7 +558,42 @@ mod tests {
 
         let broken = report(&[format!("{good}\n{{\"SECRET\n{good}")], &ALL);
         assert_has(&broken, "Cost: at least $4.00,");
-        assert_has(&broken, "Part of this session couldn't be read");
+        assert_has(&broken, "Part of this couldn't be read");
         assert!(!broken.contains("SECRET"), "{broken}");
+    }
+
+    /// What an update to Claude Code could do without anyone noticing.
+    #[test]
+    fn a_change_that_could_hide_a_cost_is_mentioned() {
+        let session = [
+            prompt(1),
+            response("a", "01:00:00"),
+            prompt(2),
+            response("b", "02:00:00"),
+            prompt(3),
+        ];
+        let normal = session.join("\n");
+        let plain = Extras {
+            details: false,
+            compare: false,
+        };
+        let fine = report(std::slice::from_ref(&normal), &plain);
+        assert_has(&fine, "Cost: $8.00,");
+        assert!(!fine.contains("too low"), "{fine}");
+
+        let new_token = normal.replace("\"output_tokens\"", "\"new_tokens\":9,\"output_tokens\"");
+        let new_token = report(&[new_token], &plain);
+        assert_has(&new_token, "Cost: at least $8.00,");
+        assert_has(&new_token, "something new about tokens");
+
+        // From some point on, responses are saved under another name.
+        let half = session[3].replace("assistant", "model-turn");
+        let half = report(&[normal.replace(&session[3], &half)], &plain);
+        assert_has(&half, "Cost: at least $4.00,");
+        assert_has(&half, "1 prompt got no response, and it isn't known why");
+
+        let none = report(&[normal.replace("assistant", "model-turn")], &plain);
+        assert_has(&none, "No responses found");
+        assert_has(&none, "may have changed");
     }
 }

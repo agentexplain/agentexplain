@@ -1,7 +1,7 @@
 {
   "metrics": {
     "session_cost": {
-      "definition": "What a session would have cost in US dollars at API rates. Each response is counted once, and each kind of token is multiplied by its model's price. If something in adjusted_by is missing, the normal price applies.",
+      "definition": "What a session would have cost in US dollars at API rates. Each response is counted once, and each kind of token is multiplied by its model's price. If something in adjusted_by is missing, the normal price applies. If something in watches holds a key that isn't in the approved log schema, the cost may be too low, so show it as \"at least\".",
       "needs": [
         "response.id",
         "model.name",
@@ -15,6 +15,9 @@
         "response.speed",
         "response.region",
         "response.web_searches"
+      ],
+      "watches": [
+        "token_usage.everything"
       ]
     },
     "session_time": {

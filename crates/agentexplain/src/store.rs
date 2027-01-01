@@ -28,7 +28,10 @@ const DESIGN: Design = Design {
         include_str!("../database/tables/schema.sql"),
         include_str!("../database/tables/cost.sql"),
     ],
-    updates: &[include_str!("../database/tables/updates/add-cost.sql")],
+    updates: &[
+        include_str!("../database/tables/updates/add-cost.sql"),
+        include_str!("../database/tables/updates/add-uncounted.sql"),
+    ],
     views: include_str!("../database/views/views.sql"),
 };
 
@@ -848,7 +851,7 @@ mod tests {
         assert_eq!(old, new);
     }
 
-    /// Every table and view, with its columns, references and unique columns.
+    /// Every table and view, with its columns, references, unique columns and rules.
     /// The order of the columns is left out, because an update can only add to
     /// the end, and our code always names the columns it wants.
     fn description(connection: &Connection) -> BTreeSet<String> {
@@ -870,6 +873,19 @@ mod tests {
                     .map(|column| format!("{:?}", row.get_ref(column).unwrap()))
                     .collect();
                 found.insert(values.join(" "));
+            }
+        }
+        // CHECK rules can only be found in the text the table was made with.
+        let mut query = connection
+            .prepare("SELECT name, sql FROM sqlite_master WHERE type = 'table'")
+            .unwrap();
+        let mut rows = query.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            let (name, sql): (String, String) = (row.get(0).unwrap(), row.get(1).unwrap());
+            for rule in sql.split("CHECK (").skip(1) {
+                let rule = rule.split("))").next().unwrap();
+                let words: Vec<&str> = rule.split_whitespace().collect();
+                found.insert(format!("rule {name} {}", words.join(" ")));
             }
         }
         found

@@ -68,12 +68,14 @@ CREATE TABLE fact_tool_call (
 
 -- Lines that may hide a cost. unreadable: it can't be read. unfinished: the same,
 -- but it was the last line, so it may still have been being written. incomplete:
--- a response without something its cost depends on.
+-- a response without something its cost depends on. uncounted: the first response
+-- in the log with something new among its tokens.
 CREATE TABLE fact_log_problem (
     log_problem_key  INTEGER PRIMARY KEY,
     run_id           INTEGER NOT NULL REFERENCES fact_run (run_id),
     agent_log_key    INTEGER NOT NULL REFERENCES dim_agent_log (agent_log_key),
     line_number      INTEGER NOT NULL,
-    problem          TEXT NOT NULL CHECK (problem IN ('unreadable', 'unfinished', 'incomplete')),
+    problem          TEXT NOT NULL
+                     CHECK (problem IN ('unreadable', 'unfinished', 'incomplete', 'uncounted')),
     UNIQUE (agent_log_key, line_number)
 );
