@@ -25,7 +25,7 @@ const DESIGN: Design = Design {
         include_str!("../database/tables/schema.sql"),
     ],
     updates: &[],
-    views: include_str!("../database/views.sql"),
+    views: include_str!("../database/views/views.sql"),
 };
 
 /// The schema a run compared its logs with. `now` has more in it than `before`
