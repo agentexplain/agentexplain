@@ -18,7 +18,7 @@ use schema_checker::draft::{approved_data_names, describe_changes, draft_schema}
 use schema_checker::names::{Names, find_data_names};
 use schema_checker::schema::{self, Schema};
 use schema_checker::shape::{RawShape, Shape};
-use store::{FileDetails, LogRead, Store};
+use store::{Approved, FileDetails, LogRead, Store};
 use timing::Timing;
 
 /// Where the approved schema is in the source code.
@@ -184,7 +184,10 @@ fn show_draft(
         &mut store,
         "draft-schema",
         &logs_read,
-        Some(now_approved),
+        Some(&Approved {
+            before: &approved,
+            now: now_approved,
+        }),
         timing,
     )
 }
@@ -293,7 +296,7 @@ fn save_run(
     store: &mut Store,
     command: &str,
     logs: &[LogRead],
-    approved: Option<&Schema>,
+    approved: Option<&Approved>,
     mut timing: Timing,
 ) -> Result<(), Box<dyn Error>> {
     let is_first = store.has_no_runs()?;

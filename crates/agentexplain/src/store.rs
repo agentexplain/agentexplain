@@ -22,6 +22,13 @@ const DATABASE_VERSION: i64 = 1;
 const CREATE_TABLES: &str = include_str!("../database/tables.sql");
 const CREATE_VIEWS: &str = include_str!("../database/views.sql");
 
+/// The schema a run compared its logs with. `now` has more in it than `before`
+/// if the run approved changes.
+pub struct Approved<'a> {
+    pub before: &'a Schema,
+    pub now: &'a Schema,
+}
+
 /// The optimized build is the one made with `--release`.
 pub const BUILD: &str = if cfg!(debug_assertions) {
     "normal"
@@ -114,7 +121,7 @@ impl Store {
         command: &str,
         started_at: SystemTime,
         logs: &[LogRead],
-        approved: Option<&Schema>,
+        approved: Option<&Approved>,
     ) -> Result<i64, Box<dyn Error>> {
         let transaction = self.connection.transaction()?;
         let command_key: i64 = transaction.query_row(
@@ -138,8 +145,8 @@ impl Store {
                 save_counts_added(&transaction, &keys, log.shape, &mut key_ids)?;
             }
         }
-        if let Some(schema) = approved {
-            update_in_schema(&transaction, schema)?;
+        if let Some(approved) = approved {
+            update_approval(&transaction, run_id, approved)?;
         }
         transaction.commit()?;
         Ok(run_id)
@@ -489,9 +496,13 @@ fn save_changes(
     Ok(())
 }
 
-/// Marks which keys the approved schema has. This covers every key ever found,
-/// not only those in the logs just read.
-fn update_in_schema(transaction: &Transaction, schema: &Schema) -> Result<(), Box<dyn Error>> {
+/// Marks which keys the approved schema has, and how each one got there. This
+/// covers every key ever found, not only those in the logs just read.
+fn update_approval(
+    transaction: &Transaction,
+    run_id: i64,
+    approved: &Approved,
+) -> Result<(), Box<dyn Error>> {
     let mut keys = transaction.prepare(
         "SELECT k.key_id, t.record_type, k.key_path, k.value_type
          FROM dim_key k
@@ -499,19 +510,43 @@ fn update_in_schema(transaction: &Transaction, schema: &Schema) -> Result<(), Bo
          JOIN dim_agent a       ON a.agent_key = t.agent_key
          WHERE a.agent_name = ?1",
     )?;
-    let mut update = transaction.prepare("UPDATE dim_key SET in_schema = ?1 WHERE key_id = ?2")?;
-    let mut rows = keys.query([&schema.agent])?;
-    let mut statuses: Vec<(bool, i64)> = Vec::new();
+    let mut rows = keys.query([&approved.now.agent])?;
+    let mut statuses: Vec<(i64, Option<&str>)> = Vec::new();
     while let Some(row) = rows.next()? {
         let (record_type, path, value_type): (String, String, String) =
             (row.get(1)?, row.get(2)?, row.get(3)?);
-        let approved = schema.record_types.get(&record_type);
-        let key = approved.and_then(|keys| keys.get(&path));
-        let in_schema = key.is_some_and(|key| key.types.contains(&value_type));
-        statuses.push((in_schema, row.get(0)?));
+        let is_in = |schema: &Schema| {
+            let keys = schema.record_types.get(&record_type);
+            let key = keys.and_then(|keys| keys.get(&path));
+            key.is_some_and(|key| key.types.contains(&value_type))
+        };
+        let approval_type = if !is_in(approved.now) {
+            None
+        } else if is_in(approved.before) {
+            Some("original load")
+        } else {
+            Some("manual approval")
+        };
+        statuses.push((row.get(0)?, approval_type));
     }
-    for (in_schema, key_id) in statuses {
-        update.execute(params![in_schema, key_id])?;
+
+    // A key that is already approved keeps the type and date it has.
+    let mut approve = transaction.prepare(
+        "UPDATE dim_key
+         SET in_schema = 1, approval_type = ?1,
+             approved_at = CASE ?1 WHEN 'manual approval'
+                 THEN (SELECT started_at FROM fact_run WHERE run_id = ?2) END
+         WHERE key_id = ?3 AND in_schema = 0",
+    )?;
+    let mut remove = transaction.prepare(
+        "UPDATE dim_key SET in_schema = 0, approval_type = NULL, approved_at = NULL
+         WHERE key_id = ?1 AND in_schema = 1",
+    )?;
+    for (key_id, approval_type) in statuses {
+        match approval_type {
+            Some(approval_type) => approve.execute(params![approval_type, run_id, key_id])?,
+            None => remove.execute([key_id])?,
+        };
     }
     Ok(())
 }
@@ -566,7 +601,11 @@ mod tests {
             r#"{"type":"user","version":"2.0","brandNew":1}"#
         );
 
-        let mut approved = schema::claude_code().unwrap();
+        let original = schema::claude_code().unwrap();
+        let unchanged = Approved {
+            before: &original,
+            now: &original,
+        };
 
         // The last check finds nothing new.
         for log in [first, &grown, &grown] {
@@ -585,7 +624,7 @@ mod tests {
             };
             let now = SystemTime::now();
             store
-                .save("draft-schema", now, &[log], Some(&approved))
+                .save("draft-schema", now, &[log], Some(&unchanged))
                 .unwrap();
         }
 
@@ -627,30 +666,57 @@ mod tests {
         let changed = store.saved("claude-code", &[(path, details(2))]).unwrap();
         assert!(!changed[0].as_ref().unwrap().is_unchanged);
 
-        let status = "SELECT key_path || ' ' || in_schema || ' ' || times_found
+        let status = "SELECT key_path || ' ' || in_schema || ' ' || times_found || ' '
+                             || COALESCE(approval_type, 'waiting')
+                             || CASE WHEN approved_at IS NULL THEN '' ELSE ', dated' END
                       FROM key_status WHERE record_type = 'user' ORDER BY key_path";
-        assert_eq!(
-            lines(&store, status),
-            ["brandNew no 1", "type yes 2", "version yes 2"]
-        );
+        let waiting = [
+            "brandNew no 1 waiting",
+            "type yes 2 original load",
+            "version yes 2 original load",
+        ];
+        assert_eq!(lines(&store, status), waiting);
 
-        // Approving a key updates it, even in a run that reads no logs.
         let key = Key {
             types: BTreeSet::from(["number".to_string()]),
             required: None,
             first_seen: Vec::new(),
             last_seen: None,
         };
-        let user_keys = approved.record_types.get_mut("user").unwrap();
+        let mut with_new_key = original.clone();
+        let user_keys = with_new_key.record_types.get_mut("user").unwrap();
         user_keys.insert("brandNew".to_string(), key);
+
+        // Approving a key updates it, even in a run that reads no logs. Later
+        // runs, where the key is part of the schema, keep what was recorded.
+        for before in [&original, &with_new_key] {
+            let approved = Approved {
+                before,
+                now: &with_new_key,
+            };
+            let now = SystemTime::now();
+            store
+                .save("draft-schema", now, &[], Some(&approved))
+                .unwrap();
+            assert_eq!(
+                lines(&store, status),
+                [
+                    "brandNew yes 1 manual approval, dated",
+                    "type yes 2 original load",
+                    "version yes 2 original load",
+                ]
+            );
+        }
+
+        // Undoing the approval makes the key wait again.
         let now = SystemTime::now();
         store
-            .save("draft-schema", now, &[], Some(&approved))
+            .save("draft-schema", now, &[], Some(&unchanged))
             .unwrap();
-        assert_eq!(lines(&store, status)[0], "brandNew yes 1");
+        assert_eq!(lines(&store, status), waiting);
         assert_eq!(
             lines(&store, "SELECT 'runs ' || COUNT(*) FROM runs"),
-            ["runs 4"]
+            ["runs 6"]
         );
     }
 
