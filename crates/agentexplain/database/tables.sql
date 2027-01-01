@@ -85,6 +85,10 @@ CREATE TABLE fact_run_step (
 
 -- session_key is empty if the log never names its session.
 -- The file size and modified time are from just before the log was read.
+-- Only part of a log is read if the rest was read before. read_from_byte and
+-- read_to_byte say which part. sha256 is the hash of everything up to
+-- read_to_byte, to check that it is still the same next time. resume_byte is
+-- where to start then, and is empty if all of it must be read.
 CREATE TABLE fact_log_read (
     log_read_id       INTEGER PRIMARY KEY,
     run_id            INTEGER NOT NULL REFERENCES fact_run (run_id),
@@ -93,6 +97,10 @@ CREATE TABLE fact_log_read (
     lines_read        INTEGER NOT NULL,
     file_size_bytes   INTEGER NOT NULL,
     file_modified_at  TEXT NOT NULL,
+    read_from_byte    INTEGER NOT NULL,
+    read_to_byte      INTEGER NOT NULL,
+    resume_byte       INTEGER,
+    sha256            TEXT NOT NULL,
     UNIQUE (run_id, agent_log_key)
 );
 

@@ -14,7 +14,8 @@ JOIN dim_step s ON s.step_key = f.step_key;
 
 CREATE VIEW logs_read AS
 SELECT r.run_id, r.started_at, r.command_name, a.agent_name, s.agent_session_id,
-       l.file_name, l.file_path, f.lines_read, f.file_size_bytes, f.file_modified_at
+       l.file_name, l.file_path, f.lines_read, f.file_size_bytes, f.file_modified_at,
+       f.read_from_byte, f.read_to_byte
 FROM fact_log_read f
 JOIN runs r             ON r.run_id = f.run_id
 JOIN dim_agent_log l    ON l.agent_log_key = f.agent_log_key

@@ -1,20 +1,22 @@
 //! The `agentexplain` command.
 
+mod reading;
 mod report;
 mod store;
 mod timing;
 
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use reading::{Reading, SavedLog, read_all, read_rest};
 use schema_checker::draft::{approved_data_names, describe_changes, draft_schema};
 use schema_checker::names::{Names, find_data_names};
 use schema_checker::schema::{self, Schema};
-use schema_checker::shape::{RawShape, Shape, read_log};
+use schema_checker::shape::{RawShape, Shape};
 use store::{FileDetails, LogRead, Store};
 use timing::Timing;
 
@@ -71,7 +73,8 @@ fn main() -> ExitCode {
 fn show_shape(path: &Path, mut timing: Timing) -> Result<(), Box<dyn Error>> {
     let file = FileDetails::of(path)?;
     timing.end_step("get ready");
-    let shape = read_log(open(path)?)?.shape(&Names::AsWritten);
+    let reading = read_all(File::open(path)?)?;
+    let shape = reading.raw.shape(&Names::AsWritten);
     timing.end_step("read the logs");
     print!("{}", report::shape_report(&shape));
     timing.end_step("print the report");
@@ -81,6 +84,8 @@ fn show_shape(path: &Path, mut timing: Timing) -> Result<(), Box<dyn Error>> {
         path: &fs::canonicalize(path)?,
         file: &file,
         shape: &shape,
+        lines_read: reading.raw.line_count(),
+        place: &reading.place,
     };
     save_run(&mut Store::open()?, "shape", &[log], None, timing)
 }
@@ -105,37 +110,32 @@ fn show_draft(
     let saved = if reread {
         logs.iter().map(|_| None).collect()
     } else {
-        store.unchanged(&approved.agent, &logs)?
+        store.saved(&approved.agent, &logs)?
     };
-    timing.end_step("look for unchanged logs");
+    timing.end_step("look up saved logs");
 
-    let results = read_changed(&logs, saved, &approved, &mut timing)?;
-    let mut shapes = Vec::new();
-    let mut was_read = Vec::new();
-    for (shape, read) in results {
-        shapes.push(shape);
-        was_read.push(read);
-    }
+    let (shapes, readings) = read_changed(&logs, saved, &approved, &mut timing)?;
 
     let draft = draft_schema(&approved, &shapes);
     let changes = describe_changes(&approved, &draft);
     timing.end_step("compare with schema");
 
     let mut logs_read = Vec::new();
-    let mut shapes_read = Vec::new();
-    for (((path, file), shape), read) in logs.iter().zip(&shapes).zip(was_read) {
-        if read {
-            shapes_read.push(shape);
+    for (((path, file), shape), reading) in logs.iter().zip(&shapes).zip(&readings) {
+        if let Some(reading) = reading {
             logs_read.push(LogRead {
                 agent: &approved.agent,
                 path,
                 file,
                 shape,
+                lines_read: reading.raw.line_count(),
+                place: &reading.place,
             });
         }
     }
     let skipped = logs.len() - logs_read.len();
-    print!("{}", report::draft_report(&shapes_read, skipped, &changes));
+    let read: Vec<&Reading> = readings.iter().flatten().collect();
+    print!("{}", report::draft_report(&read, skipped, &changes));
     if let Some(out) = out {
         let mut file = File::create_new(out)?;
         file.write_all(schema::to_text(&draft).as_bytes())?;
@@ -152,39 +152,49 @@ fn show_draft(
     )
 }
 
-/// Reads each log that has nothing saved. Returns every log's shape, and
-/// whether the log was read.
+/// What was read of each log, if anything was.
+type Readings = Vec<Option<Reading>>;
+
+/// Reads what isn't saved yet. Returns the shape of every log.
 fn read_changed(
     logs: &[(PathBuf, FileDetails)],
-    mut saved: Vec<Option<Shape>>,
+    mut saved: Vec<Option<SavedLog>>,
     approved: &Schema,
     timing: &mut Timing,
-) -> io::Result<Vec<(Shape, bool)>> {
-    let mut raw_shapes: Vec<Option<RawShape>> = logs.iter().map(|_| None).collect();
+) -> Result<(Vec<Shape>, Readings), Box<dyn Error>> {
+    let mut readings: Readings = logs.iter().map(|_| None).collect();
     let names = loop {
-        for (((path, _), saved), raw) in logs.iter().zip(&saved).zip(&mut raw_shapes) {
-            if saved.is_none() && raw.is_none() {
-                *raw = Some(read_log(open(path)?)?);
+        for (((path, _), saved), reading) in logs.iter().zip(&mut saved).zip(&mut readings) {
+            if reading.is_some() || saved.as_ref().is_some_and(|log| log.is_unchanged) {
+                continue;
+            }
+            if let Some(log) = saved {
+                *reading = read_rest(File::open(path)?, &log.place)?;
+            }
+            if reading.is_none() {
+                *saved = None;
+                *reading = Some(read_all(File::open(path)?)?);
             }
         }
         timing.end_step("read the logs");
 
         let mut places = approved_data_names(approved);
-        for shape in saved.iter().flatten() {
-            places.extend(shape.data_places());
+        for log in saved.iter().flatten() {
+            places.extend(log.shape.data_places());
         }
-        let read: Vec<&RawShape> = raw_shapes.iter().flatten().collect();
+        let read: Vec<&RawShape> = readings.iter().flatten().map(|log| &log.raw).collect();
         find_data_names(&read, &mut places);
 
-        // A log just read can show that names saved from another log are data.
-        // That log has to be read again, so its names are written as `*`.
+        // What was just read can show that names saved earlier are data. Those
+        // logs have to be read in full, so the names are written as `*`.
         let mut outdated = false;
-        for shape in &mut saved {
-            if shape
+        for (saved, reading) in saved.iter_mut().zip(&mut readings) {
+            if saved
                 .as_ref()
-                .is_some_and(|shape| shape.has_ungrouped_names(&places))
+                .is_some_and(|log| log.shape.has_ungrouped_names(&places))
             {
-                *shape = None;
+                *saved = None;
+                *reading = None;
                 outdated = true;
             }
         }
@@ -193,16 +203,23 @@ fn read_changed(
         }
     };
 
-    let mut results = Vec::new();
-    for (saved, raw) in saved.into_iter().zip(raw_shapes) {
-        match (saved, raw) {
-            (Some(shape), _) => results.push((shape, false)),
-            (None, Some(raw)) => results.push((raw.shape(&names), true)),
-            (None, None) => {}
+    let mut shapes = Vec::new();
+    for (saved, reading) in saved.into_iter().zip(&readings) {
+        let mut shape = saved.map(|log| log.shape).unwrap_or_default();
+        if let Some(reading) = reading {
+            if let Some(part) = &reading.already_saved
+                && !shape.subtract(&part.shape(&names))
+            {
+                return Err(
+                    "the saved counts don't match a log. Run this again with --reread".into(),
+                );
+            }
+            shape.add(&reading.raw.shape(&names));
         }
+        shapes.push(shape);
     }
     timing.end_step("group data names");
-    Ok(results)
+    Ok((shapes, readings))
 }
 
 fn find_logs(folder: &Path) -> io::Result<Vec<PathBuf>> {
@@ -228,8 +245,4 @@ fn save_run(
     let run_id = store.save(command, timing.started_at, logs, approved)?;
     timing.end_step("save to database");
     store.save_timing(run_id, &timing)
-}
-
-fn open(path: &Path) -> io::Result<BufReader<File>> {
-    Ok(BufReader::new(File::open(path)?))
 }

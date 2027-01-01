@@ -3,6 +3,8 @@
 use schema_checker::shape::{Group, GroupKey, Shape};
 use schema_checker::versions::label;
 
+use crate::reading::Reading;
+
 pub fn shape_report(shape: &Shape) -> String {
     let mut report = String::new();
     if shape.groups.is_empty() {
@@ -25,17 +27,16 @@ pub fn shape_report(shape: &Shape) -> String {
     report
 }
 
-/// `read` is the shapes of the logs that were read, not those skipped.
-pub fn draft_report(read: &[&Shape], skipped: usize, changes: &[String]) -> String {
-    let mut records = 0;
-    let mut unreadable = 0;
-    for shape in read {
-        unreadable += shape.unreadable_lines.len();
-        for group in shape.groups.values() {
-            records += group.record_count;
-        }
-    }
+/// `read` is what was read in this run, and `skipped` is how many logs weren't.
+pub fn draft_report(read: &[&Reading], skipped: usize, changes: &[String]) -> String {
+    let records: usize = read.iter().map(|log| log.raw.record_count()).sum();
+    let unreadable: usize = read.iter().map(|log| log.raw.unreadable_count()).sum();
+    let continued = read.iter().filter(|log| log.place.from > 0).count();
+
     let mut report = format!("Read {} logs, {records} records\n", read.len());
+    if continued > 0 {
+        report.push_str(&format!("Read only the new part of {continued} logs\n"));
+    }
     if skipped > 0 {
         report.push_str(&format!("Skipped {skipped} logs that haven't changed\n"));
     }

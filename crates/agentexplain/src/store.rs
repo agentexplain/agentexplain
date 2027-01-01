@@ -13,6 +13,7 @@ use schema_checker::schema::Schema;
 use schema_checker::shape::{GroupKey, Shape, value_type};
 use schema_checker::versions::label;
 
+use crate::reading::{Place, SavedLog};
 use crate::timing::Timing;
 
 /// Goes up by one each time the tables change.
@@ -52,6 +53,8 @@ pub struct LogRead<'a> {
     pub path: &'a Path,
     pub file: &'a FileDetails,
     pub shape: &'a Shape,
+    pub lines_read: usize,
+    pub place: &'a Place,
 }
 
 pub struct Store {
@@ -133,24 +136,26 @@ impl Store {
         Ok(run_id)
     }
 
-    /// For each log, what is already saved about it, if it hasn't changed since
-    /// this version of the program last checked it.
-    pub fn unchanged(
+    /// For each log, what is already saved about it, if this version of the
+    /// program was the last to check it.
+    pub fn saved(
         &self,
         agent: &str,
         logs: &[(PathBuf, FileDetails)],
-    ) -> Result<Vec<Option<Shape>>, Box<dyn Error>> {
+    ) -> Result<Vec<Option<SavedLog>>, Box<dyn Error>> {
         let mut shapes: BTreeMap<i64, Shape> = BTreeMap::new();
         let mut log_keys = Vec::new();
         let mut last_read = self.connection.prepare(
-            "SELECT l.agent_log_key, f.lines_read
+            "SELECT l.agent_log_key, f.read_from_byte, f.read_to_byte, f.resume_byte, f.sha256,
+                    f.file_size_bytes = ?3
+                    AND f.file_modified_at = strftime('%Y-%m-%dT%H:%M:%SZ', ?4, 'unixepoch'),
+                    s.agent_session_id
              FROM fact_log_read f
              JOIN dim_agent_log l ON l.agent_log_key = f.agent_log_key
              JOIN dim_agent a     ON a.agent_key = l.agent_key
              JOIN runs r          ON r.run_id = f.run_id
+             LEFT JOIN dim_session s ON s.session_key = f.session_key
              WHERE a.agent_name = ?1 AND l.file_path = ?2
-               AND f.file_size_bytes = ?3
-               AND f.file_modified_at = strftime('%Y-%m-%dT%H:%M:%SZ', ?4, 'unixepoch')
                AND r.app_version = ?5
                AND f.run_id = (
                    SELECT MAX(checked.run_id)
@@ -173,18 +178,36 @@ impl Store {
                 continue;
             };
             let log_key: i64 = row.get(0)?;
+            let resume: Option<i64> = row.get(3)?;
+            let place = Place {
+                from: u64::try_from(row.get::<_, i64>(1)?)?,
+                to: u64::try_from(row.get::<_, i64>(2)?)?,
+                resume: resume.map(u64::try_from).transpose()?,
+                sha256: row.get(4)?,
+            };
+            let is_unchanged: bool = row.get(5)?;
             let shape = Shape {
-                line_count: usize::try_from(row.get::<_, i64>(1)?)?,
+                session_id: row.get(6)?,
                 ..Shape::default()
             };
             shapes.insert(log_key, shape);
-            log_keys.push(Some(log_key));
+            log_keys.push(Some((log_key, is_unchanged, place)));
         }
         if !shapes.is_empty() {
             self.load_counts(&mut shapes)?;
         }
-        let saved = log_keys.into_iter().map(|key| shapes.remove(&key?));
-        Ok(saved.collect())
+        let mut saved = Vec::new();
+        for log in log_keys {
+            saved.push(log.and_then(|(log_key, is_unchanged, place)| {
+                let shape = shapes.remove(&log_key)?;
+                Some(SavedLog {
+                    shape,
+                    is_unchanged,
+                    place,
+                })
+            }));
+        }
+        Ok(saved)
     }
 
     /// Fills in the saved records and keys of these logs, by log key.
@@ -308,15 +331,21 @@ fn save_log(
 
     transaction.execute(
         "INSERT INTO fact_log_read
-             (run_id, session_key, agent_log_key, lines_read, file_size_bytes, file_modified_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%SZ', ?6, 'unixepoch'))",
+             (run_id, session_key, agent_log_key, lines_read, file_size_bytes, file_modified_at,
+              read_from_byte, read_to_byte, resume_byte, sha256)
+         VALUES (?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%SZ', ?6, 'unixepoch'),
+                 ?7, ?8, ?9, ?10)",
         params![
             run_id,
             session,
             log_key,
-            i64::try_from(log.shape.line_count)?,
+            i64::try_from(log.lines_read)?,
             i64::try_from(log.file.size_bytes)?,
-            unix_seconds(log.file.modified_at)?
+            unix_seconds(log.file.modified_at)?,
+            i64::try_from(log.place.from)?,
+            i64::try_from(log.place.to)?,
+            log.place.resume.map(i64::try_from).transpose()?,
+            log.place.sha256
         ],
     )?;
     Ok(LogKeys {
@@ -490,7 +519,8 @@ mod tests {
 
     use schema_checker::names::Names;
     use schema_checker::schema::{self, Key};
-    use schema_checker::shape::read_log;
+
+    use crate::reading::read_all;
 
     #[test]
     fn checking_a_growing_log_again_adds_only_what_is_new() {
@@ -507,7 +537,8 @@ mod tests {
 
         // The last check finds nothing new.
         for log in [first, &grown, &grown] {
-            let shape = read_log(log.as_bytes()).unwrap().shape(&Names::AsWritten);
+            let reading = read_all(log.as_bytes()).unwrap();
+            let shape = reading.raw.shape(&Names::AsWritten);
             let log = LogRead {
                 agent: "claude-code",
                 path: Path::new("logs/a.jsonl"),
@@ -516,6 +547,8 @@ mod tests {
                     modified_at: UNIX_EPOCH,
                 },
                 shape: &shape,
+                lines_read: reading.raw.line_count(),
+                place: &reading.place,
             };
             let now = SystemTime::now();
             store
@@ -540,9 +573,12 @@ mod tests {
         };
         let path = PathBuf::from("logs/a.jsonl");
         let saved = store
-            .unchanged("claude-code", &[(path.clone(), details(1))])
+            .saved("claude-code", &[(path.clone(), details(1))])
             .unwrap();
-        let read = read_log(grown.as_bytes()).unwrap().shape(&Names::AsWritten);
+        let read = read_all(grown.as_bytes())
+            .unwrap()
+            .raw
+            .shape(&Names::AsWritten);
         let counts = |shape: &Shape| -> Vec<String> {
             let groups = shape.groups.iter();
             groups
@@ -552,11 +588,11 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(counts(saved[0].as_ref().unwrap()), counts(&read));
-        let changed = store
-            .unchanged("claude-code", &[(path, details(2))])
-            .unwrap();
-        assert!(changed[0].is_none());
+        let saved = saved[0].as_ref().unwrap();
+        assert!(saved.is_unchanged);
+        assert_eq!(counts(&saved.shape), counts(&read));
+        let changed = store.saved("claude-code", &[(path, details(2))]).unwrap();
+        assert!(!changed[0].as_ref().unwrap().is_unchanged);
 
         let status = "SELECT key_path || ' ' || in_schema || ' ' || times_found
                       FROM key_status WHERE record_type = 'user' ORDER BY key_path";
