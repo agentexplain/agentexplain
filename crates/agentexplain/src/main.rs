@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use reading::{Reading, SavedLog, read_all, read_rest};
+use reading::{Reading, SavedLog, WaitingLog, read_all, read_together};
 use report::DraftRun;
 use schema_checker::draft::{approved_data_names, describe_changes, draft_schema};
 use schema_checker::names::{Names, find_data_names};
@@ -218,18 +218,18 @@ fn read_changed(
 ) -> Result<(Vec<Shape>, Readings), Box<dyn Error>> {
     let mut readings: Readings = logs.iter().map(|_| None).collect();
     let names = loop {
+        let mut waiting = Vec::new();
         for (((path, _), saved), reading) in logs.iter().zip(&mut saved).zip(&mut readings) {
-            if reading.is_some() || saved.as_ref().is_some_and(|log| log.is_unchanged) {
-                continue;
-            }
-            if let Some(log) = saved {
-                *reading = read_rest(File::open(path)?, &log.place)?;
-            }
-            if reading.is_none() {
-                *saved = None;
-                *reading = Some(read_all(File::open(path)?)?);
+            let is_unchanged = saved.as_ref().is_some_and(|log| log.is_unchanged);
+            if reading.is_none() && !is_unchanged {
+                waiting.push(WaitingLog {
+                    path,
+                    saved,
+                    reading,
+                });
             }
         }
+        read_together(waiting)?;
         timing.end_step("read the logs");
 
         let mut places = approved_data_names(approved);
