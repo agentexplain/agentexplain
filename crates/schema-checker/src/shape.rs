@@ -1,14 +1,19 @@
 //! Counts what a log is made of: its record types, fields and value types.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead};
 
 use serde_json::{Map, Value};
 
 use crate::claude_code;
 use crate::lines::{Line, read_lines};
-use crate::names::Names;
-use crate::versions::{Versions, between};
+use crate::names::{Names, places_in};
+use crate::versions::{Versions, between, from_label};
+
+/// How a record that names no type is shown.
+const NO_TYPE: &str = "(no type)";
+
+const VALUE_TYPES: [&str; 6] = ["null", "true/false", "number", "text", "list", "object"];
 
 /// The shape of one log.
 #[derive(Default)]
@@ -28,9 +33,38 @@ pub struct GroupKey {
     pub versions: Versions,
 }
 
+impl Shape {
+    /// The objects whose names were written as `*`.
+    pub fn data_places(&self) -> BTreeSet<String> {
+        places_in(self.groups.values().flat_map(|group| group.fields.keys()))
+    }
+
+    /// Whether any name is written out that should now be `*`. This happens
+    /// when a later log shows that the names in some object are data.
+    pub fn has_ungrouped_names(&self, places: &BTreeSet<String>) -> bool {
+        let mut paths = self.groups.values().flat_map(|group| group.fields.keys());
+        paths.any(|path| {
+            places.iter().any(|place| {
+                let name = path
+                    .strip_prefix(place.as_str())
+                    .and_then(|rest| rest.strip_prefix('.'));
+                name.is_some_and(|name| !name.starts_with('*'))
+            })
+        })
+    }
+}
+
 impl GroupKey {
+    /// Builds a key from the text in `type_label` and a version label.
+    pub fn from_labels(record_type: &str, version: &str) -> GroupKey {
+        GroupKey {
+            record_type: (record_type != NO_TYPE).then(|| record_type.to_string()),
+            versions: from_label(version),
+        }
+    }
+
     pub fn type_label(&self) -> String {
-        self.record_type.clone().unwrap_or("(no type)".to_string())
+        self.record_type.clone().unwrap_or(NO_TYPE.to_string())
     }
 }
 
@@ -236,6 +270,11 @@ pub fn join(object_path: &str, name: &str) -> String {
     }
 }
 
+/// The value type with this name, if there is one.
+pub fn value_type(name: &str) -> Option<&'static str> {
+    VALUE_TYPES.into_iter().find(|known| *known == name)
+}
+
 fn type_name(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
@@ -251,6 +290,20 @@ fn type_name(value: &Value) -> &'static str {
 mod tests {
     use super::*;
     use crate::versions::label;
+
+    #[test]
+    fn names_are_ungrouped_if_a_later_log_shows_they_are_data() {
+        let log = r#"{"type":"user","files":{"LICENSE":1}}"#;
+        let shape = read_log(log.as_bytes()).unwrap().shape(&Names::AsWritten);
+        let files = BTreeSet::from(["files".to_string()]);
+
+        assert!(shape.has_ungrouped_names(&files));
+        assert!(!shape.has_ungrouped_names(&BTreeSet::from(["file".to_string()])));
+        let grouped = read_log(log.as_bytes())
+            .unwrap()
+            .shape(&Names::Grouped(files.clone()));
+        assert!(!grouped.has_ungrouped_names(&files));
+    }
 
     #[test]
     fn a_record_without_a_version_gets_the_ones_around_it() {

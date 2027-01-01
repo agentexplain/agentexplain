@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::names::places_in;
 use crate::schema::{Key, Schema};
 use crate::shape::{Fields, Shape};
 use crate::versions::{Versions, label};
@@ -17,11 +18,7 @@ struct Found {
 
 /// The objects whose names the approved schema already writes as `*`.
 pub fn approved_data_names(schema: &Schema) -> BTreeSet<String> {
-    let paths = schema.record_types.values().flat_map(|keys| keys.keys());
-    paths
-        .filter_map(|path| path.strip_suffix(".*"))
-        .map(|place| place.to_string())
-        .collect()
+    places_in(schema.record_types.values().flat_map(|keys| keys.keys()))
 }
 
 /// Starts from the approved schema, so keys these logs don't use are kept.

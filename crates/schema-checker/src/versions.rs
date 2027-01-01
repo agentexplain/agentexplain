@@ -13,6 +13,18 @@ pub fn label(versions: &[String]) -> String {
     }
 }
 
+/// The opposite of `label`.
+pub fn from_label(label: &str) -> Versions {
+    if label == "unknown" {
+        Vec::new()
+    } else {
+        label
+            .split('|')
+            .map(|version| version.to_string())
+            .collect()
+    }
+}
+
 /// A log is written in order, so a record that names no version came from the
 /// version around it. If the versions before and after differ, the program was
 /// updated somewhere in between, and it could be either.

@@ -15,8 +15,16 @@ pub enum Names {
     Grouped(BTreeSet<String>),
 }
 
+/// The objects whose names are already written as `*` in these paths.
+pub fn places_in<'a>(paths: impl Iterator<Item = &'a String>) -> BTreeSet<String> {
+    paths
+        .filter_map(|path| path.strip_suffix(".*"))
+        .map(|place| place.to_string())
+        .collect()
+}
+
 /// Adds the path of every object in the logs whose names are data.
-pub fn find_data_names(logs: &[RawShape], places: &mut BTreeSet<String>) {
+pub fn find_data_names(logs: &[&RawShape], places: &mut BTreeSet<String>) {
     let records: Vec<&Node> = logs.iter().flat_map(|log| log.records()).collect();
     search("", &records, places);
 }

@@ -25,16 +25,20 @@ pub fn shape_report(shape: &Shape) -> String {
     report
 }
 
-pub fn draft_report(shapes: &[Shape], changes: &[String]) -> String {
+/// `read` is the shapes of the logs that were read, not those skipped.
+pub fn draft_report(read: &[&Shape], skipped: usize, changes: &[String]) -> String {
     let mut records = 0;
     let mut unreadable = 0;
-    for shape in shapes {
+    for shape in read {
         unreadable += shape.unreadable_lines.len();
         for group in shape.groups.values() {
             records += group.record_count;
         }
     }
-    let mut report = format!("Read {} logs, {records} records\n", shapes.len());
+    let mut report = format!("Read {} logs, {records} records\n", read.len());
+    if skipped > 0 {
+        report.push_str(&format!("Skipped {skipped} logs that haven't changed\n"));
+    }
     if unreadable > 0 {
         report.push_str(&format!("Skipped {unreadable} unreadable lines\n"));
     }
@@ -102,7 +106,7 @@ mod tests {
         let approved = schema::claude_code().unwrap();
         let mut places = BTreeSet::new();
         let raw = read_log(log.as_bytes()).unwrap();
-        find_data_names(std::slice::from_ref(&raw), &mut places);
+        find_data_names(&[&raw], &mut places);
         let shape = raw.shape(&Names::Grouped(places));
 
         let draft = draft_schema(&approved, &[shape]);

@@ -10,7 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, Transaction, params};
 use schema_checker::schema::Schema;
-use schema_checker::shape::Shape;
+use schema_checker::shape::{GroupKey, Shape, value_type};
 use schema_checker::versions::label;
 
 use crate::timing::Timing;
@@ -131,6 +131,109 @@ impl Store {
         }
         transaction.commit()?;
         Ok(run_id)
+    }
+
+    /// For each log, what is already saved about it, if it hasn't changed since
+    /// this version of the program last checked it.
+    pub fn unchanged(
+        &self,
+        agent: &str,
+        logs: &[(PathBuf, FileDetails)],
+    ) -> Result<Vec<Option<Shape>>, Box<dyn Error>> {
+        let mut shapes: BTreeMap<i64, Shape> = BTreeMap::new();
+        let mut log_keys = Vec::new();
+        let mut last_read = self.connection.prepare(
+            "SELECT l.agent_log_key, f.lines_read
+             FROM fact_log_read f
+             JOIN dim_agent_log l ON l.agent_log_key = f.agent_log_key
+             JOIN dim_agent a     ON a.agent_key = l.agent_key
+             JOIN runs r          ON r.run_id = f.run_id
+             WHERE a.agent_name = ?1 AND l.file_path = ?2
+               AND f.file_size_bytes = ?3
+               AND f.file_modified_at = strftime('%Y-%m-%dT%H:%M:%SZ', ?4, 'unixepoch')
+               AND r.app_version = ?5
+               AND f.run_id = (
+                   SELECT MAX(checked.run_id)
+                   FROM fact_log_read checked
+                   JOIN runs USING (run_id)
+                   WHERE checked.agent_log_key = l.agent_log_key
+                     AND command_name = 'draft-schema'
+               )",
+        )?;
+        for (path, file) in logs {
+            let mut rows = last_read.query(params![
+                agent,
+                plain_path(path),
+                i64::try_from(file.size_bytes)?,
+                unix_seconds(file.modified_at)?,
+                env!("CARGO_PKG_VERSION"),
+            ])?;
+            let Some(row) = rows.next()? else {
+                log_keys.push(None);
+                continue;
+            };
+            let log_key: i64 = row.get(0)?;
+            let shape = Shape {
+                line_count: usize::try_from(row.get::<_, i64>(1)?)?,
+                ..Shape::default()
+            };
+            shapes.insert(log_key, shape);
+            log_keys.push(Some(log_key));
+        }
+        if !shapes.is_empty() {
+            self.load_counts(&mut shapes)?;
+        }
+        let saved = log_keys.into_iter().map(|key| shapes.remove(&key?));
+        Ok(saved.collect())
+    }
+
+    /// Fills in the saved records and keys of these logs, by log key.
+    fn load_counts(&self, shapes: &mut BTreeMap<i64, Shape>) -> Result<(), Box<dyn Error>> {
+        let mut records = self.connection.prepare(
+            "SELECT f.agent_log_key, t.record_type, v.agent_version, SUM(f.records_added)
+             FROM fact_records_checked f
+             JOIN dim_record_type t   ON t.record_type_key = f.record_type_key
+             JOIN dim_agent_version v ON v.agent_version_key = f.agent_version_key
+             GROUP BY f.agent_log_key, f.record_type_key, f.agent_version_key
+             HAVING SUM(f.records_added) > 0",
+        )?;
+        let mut rows = records.query([])?;
+        while let Some(row) = rows.next()? {
+            if let Some(shape) = shapes.get_mut(&row.get(0)?) {
+                let (record_type, version): (String, String) = (row.get(1)?, row.get(2)?);
+                let key = GroupKey::from_labels(&record_type, &version);
+                let count: i64 = row.get(3)?;
+                shape.groups.entry(key).or_default().record_count = usize::try_from(count)?;
+            }
+        }
+
+        let mut keys = self.connection.prepare(
+            "SELECT f.agent_log_key, t.record_type, v.agent_version, k.key_path, k.value_type,
+                    SUM(f.times_added)
+             FROM fact_keys_found f
+             JOIN dim_key k           ON k.key_id = f.key_id
+             JOIN dim_record_type t   ON t.record_type_key = k.record_type_key
+             JOIN dim_agent_version v ON v.agent_version_key = f.agent_version_key
+             GROUP BY f.agent_log_key, f.key_id, f.agent_version_key
+             HAVING SUM(f.times_added) > 0",
+        )?;
+        let mut rows = keys.query([])?;
+        while let Some(row) = rows.next()? {
+            if let Some(shape) = shapes.get_mut(&row.get(0)?) {
+                let (record_type, version): (String, String) = (row.get(1)?, row.get(2)?);
+                let type_name: String = row.get(4)?;
+                let value_type =
+                    value_type(&type_name).ok_or("unknown value type in the database")?;
+                let count: i64 = row.get(5)?;
+                let group = shape
+                    .groups
+                    .entry(GroupKey::from_labels(&record_type, &version))
+                    .or_default();
+                let types = group.fields.entry(row.get(3)?).or_default();
+                types.insert(value_type, usize::try_from(count)?);
+            }
+        }
+        Ok(())
     }
 
     /// Saved separately, because saving the run is one of the steps timed.
@@ -410,7 +513,7 @@ mod tests {
                 path: Path::new("logs/a.jsonl"),
                 file: &FileDetails {
                     size_bytes: 1,
-                    modified_at: SystemTime::now(),
+                    modified_at: UNIX_EPOCH,
                 },
                 shape: &shape,
             };
@@ -429,6 +532,31 @@ mod tests {
                  ORDER BY agent_version, record_type",
         );
         assert_eq!(totals, ["1.0 user 1", "1.0|2.0 mode 1", "2.0 user 1"]);
+
+        // What is saved matches the log, and only while the file is the same.
+        let details = |size_bytes| FileDetails {
+            size_bytes,
+            modified_at: UNIX_EPOCH,
+        };
+        let path = PathBuf::from("logs/a.jsonl");
+        let saved = store
+            .unchanged("claude-code", &[(path.clone(), details(1))])
+            .unwrap();
+        let read = read_log(grown.as_bytes()).unwrap().shape(&Names::AsWritten);
+        let counts = |shape: &Shape| -> Vec<String> {
+            let groups = shape.groups.iter();
+            groups
+                .map(|(key, group)| {
+                    let name = format!("{} {}", key.type_label(), label(&key.versions));
+                    format!("{name} {} {:?}", group.record_count, group.fields)
+                })
+                .collect()
+        };
+        assert_eq!(counts(saved[0].as_ref().unwrap()), counts(&read));
+        let changed = store
+            .unchanged("claude-code", &[(path, details(2))])
+            .unwrap();
+        assert!(changed[0].is_none());
 
         let status = "SELECT key_path || ' ' || in_schema || ' ' || times_found
                       FROM key_status WHERE record_type = 'user' ORDER BY key_path";
