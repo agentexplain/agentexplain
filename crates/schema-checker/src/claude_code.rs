@@ -10,6 +10,10 @@ pub fn version(record: &Map<String, Value>) -> Option<String> {
     text_field(record, "version")
 }
 
+pub fn session_id(record: &Map<String, Value>) -> Option<String> {
+    text_field(record, "sessionId")
+}
+
 /// The names inside these objects were chosen by whoever wrote each tool, so
 /// they change with the tools a person has. They aren't part of the log format.
 pub fn holds_tool_settings(path: &str) -> bool {

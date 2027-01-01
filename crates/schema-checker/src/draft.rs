@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::schema::{Checked, Key, Schema};
+use crate::schema::{Key, Schema};
 use crate::shape::{Fields, Shape};
 use crate::versions::{Versions, label};
 
@@ -24,11 +24,9 @@ pub fn approved_data_names(schema: &Schema) -> BTreeSet<String> {
         .collect()
 }
 
-/// Starts from the approved schema, so keys these logs don't use are
-/// kept. The counts of what was checked come from these logs only.
+/// Starts from the approved schema, so keys these logs don't use are kept.
 pub fn draft_schema(approved: &Schema, shapes: &[Shape]) -> Schema {
     let mut draft = approved.clone();
-    draft.checked = count_checked(shapes);
     for (record_type, found) in combine(shapes) {
         let keys = draft.record_types.entry(record_type).or_default();
         for (path, types) in &found.fields {
@@ -102,7 +100,7 @@ pub fn describe_changes(approved: &Schema, draft: &Schema) -> Vec<String> {
 fn combine(shapes: &[Shape]) -> BTreeMap<String, Found> {
     let mut all: BTreeMap<String, Found> = BTreeMap::new();
     for (key, group) in shapes.iter().flat_map(|shape| &shape.groups) {
-        let found = all.entry(type_label(&key.record_type)).or_default();
+        let found = all.entry(key.type_label()).or_default();
         found.record_count += group.record_count;
         for (path, types) in &group.fields {
             let versions = found.versions.entry(path.clone()).or_default();
@@ -114,27 +112,6 @@ fn combine(shapes: &[Shape]) -> BTreeMap<String, Found> {
         }
     }
     all
-}
-
-fn count_checked(shapes: &[Shape]) -> BTreeMap<String, Checked> {
-    let mut all: BTreeMap<String, Checked> = BTreeMap::new();
-    for shape in shapes {
-        let mut versions_in_log = BTreeSet::new();
-        for (key, group) in &shape.groups {
-            let version = label(&key.versions);
-            let checked = all.entry(version.clone()).or_default();
-            let records = checked.records.entry(type_label(&key.record_type));
-            *records.or_default() += group.record_count;
-            if versions_in_log.insert(version) {
-                checked.logs += 1;
-            }
-        }
-    }
-    all
-}
-
-fn type_label(record_type: &Option<String>) -> String {
-    record_type.clone().unwrap_or("(no type)".to_string())
 }
 
 /// Required means it was there every time it could have been. That question
