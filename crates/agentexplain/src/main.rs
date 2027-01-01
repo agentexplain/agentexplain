@@ -11,14 +11,18 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use reading::{Reading, SavedLog, read_all, read_rest};
+use report::DraftRun;
 use schema_checker::draft::{approved_data_names, describe_changes, draft_schema};
 use schema_checker::names::{Names, find_data_names};
 use schema_checker::schema::{self, Schema};
 use schema_checker::shape::{RawShape, Shape};
 use store::{FileDetails, LogRead, Store};
 use timing::Timing;
+
+/// Where the approved schema is in the source code.
+const SCHEMA_FILE: &str = "crates/schema-checker/definitions/claude-code/log-schema.json";
 
 /// The only agent whose logs we can read so far.
 const AGENT: &str = "claude-code";
@@ -41,13 +45,25 @@ enum Command {
     DraftSchema {
         /// The folder of session logs to read (.jsonl files)
         folder: PathBuf,
-        /// Save the draft to a new file. An existing file is never replaced
-        #[arg(long)]
-        out: Option<PathBuf>,
-        /// Read every log again, even those that haven't changed
-        #[arg(long)]
-        reread: bool,
+        #[command(flatten)]
+        options: DraftOptions,
     },
+}
+
+#[derive(Args)]
+struct DraftOptions {
+    /// Save the draft to a new file. An existing file is never replaced
+    #[arg(long)]
+    out: Option<PathBuf>,
+    /// List every change waiting for approval, not only the new ones
+    #[arg(long)]
+    all: bool,
+    /// Write every change into the approved schema file
+    #[arg(long, value_name = "SCHEMA FILE", conflicts_with = "out")]
+    approve: Option<PathBuf>,
+    /// Read every log again, even those that haven't changed
+    #[arg(long)]
+    reread: bool,
 }
 
 fn main() -> ExitCode {
@@ -55,11 +71,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Shape { path } => show_shape(&path, timing),
-        Command::DraftSchema {
-            folder,
-            out,
-            reread,
-        } => show_draft(&folder, out.as_deref(), reread, timing),
+        Command::DraftSchema { folder, options } => show_draft(&folder, &options, timing),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -91,14 +103,13 @@ fn show_shape(path: &Path, mut timing: Timing) -> Result<(), Box<dyn Error>> {
 }
 
 fn show_draft(
-    folder: &Path,
-    out: Option<&Path>,
-    reread: bool,
+    typed_folder: &Path,
+    options: &DraftOptions,
     mut timing: Timing,
 ) -> Result<(), Box<dyn Error>> {
     let approved = schema::claude_code()?;
     // The full path, so a log is recognized however the folder was typed.
-    let folder = fs::canonicalize(folder)?;
+    let folder = fs::canonicalize(typed_folder)?;
     let mut logs = Vec::new();
     for path in find_logs(&folder)? {
         let file = FileDetails::of(&path)?;
@@ -107,17 +118,26 @@ fn show_draft(
     timing.end_step("get ready");
 
     let mut store = Store::open()?;
-    let saved = if reread {
-        logs.iter().map(|_| None).collect()
-    } else {
-        store.saved(&approved.agent, &logs)?
-    };
+    let mut saved = store.saved(&approved.agent, &logs)?;
+    let mut shapes_before = Vec::new();
+    for log in &mut saved {
+        if let Some(found) = log {
+            shapes_before.push(found.shape.clone());
+            if options.reread || !found.is_current {
+                *log = None;
+            }
+        }
+    }
     timing.end_step("look up saved logs");
 
     let (shapes, readings) = read_changed(&logs, saved, &approved, &mut timing)?;
 
     let draft = draft_schema(&approved, &shapes);
     let changes = describe_changes(&approved, &draft);
+    let draft_before = draft_schema(&approved, &shapes_before);
+    let changes_before = describe_changes(&approved, &draft_before);
+    let mut new_changes = changes.clone();
+    new_changes.retain(|change| !changes_before.contains(change));
     timing.end_step("compare with schema");
 
     let mut logs_read = Vec::new();
@@ -135,11 +155,28 @@ fn show_draft(
     }
     let skipped = logs.len() - logs_read.len();
     let read: Vec<&Reading> = readings.iter().flatten().collect();
-    print!("{}", report::draft_report(&read, skipped, &changes));
-    if let Some(out) = out {
+    let draft_run = DraftRun {
+        read: &read,
+        skipped,
+        changes: &changes,
+        new_changes: &new_changes,
+    };
+    print!("{}", report::draft_report(&draft_run, options.all));
+    if let Some(out) = &options.out {
         let mut file = File::create_new(out)?;
         file.write_all(schema::to_text(&draft).as_bytes())?;
         println!("Saved the draft. The approved schema hasn't changed.");
+    }
+    let mut now_approved = &approved;
+    if let Some(file) = &options.approve {
+        approve(file, &approved, &draft)?;
+        now_approved = &draft;
+        println!(
+            "Approved {} changes. To review them, run: git diff",
+            changes.len()
+        );
+    } else if !changes.is_empty() {
+        print!("{}", report::next_commands(typed_folder, SCHEMA_FILE));
     }
     timing.end_step("print the report");
 
@@ -147,9 +184,26 @@ fn show_draft(
         &mut store,
         "draft-schema",
         &logs_read,
-        Some(&approved),
+        Some(now_approved),
         timing,
     )
+}
+
+/// Writes the draft over the approved schema. Refuses if the file isn't the one
+/// this program was built with, because it could have edits the draft lacks.
+fn approve(file: &Path, approved: &Schema, draft: &Schema) -> Result<(), Box<dyn Error>> {
+    let current = fs::read_to_string(file)?;
+    if current.replace("\r\n", "\n") != schema::to_text(approved) {
+        return Err(
+            "that file isn't the schema this program was built with. Nothing was approved".into(),
+        );
+    }
+    let mut text = schema::to_text(draft);
+    if current.contains("\r\n") {
+        text = text.replace('\n', "\r\n");
+    }
+    fs::write(file, text)?;
+    Ok(())
 }
 
 /// What was read of each log, if anything was.
@@ -242,7 +296,12 @@ fn save_run(
     approved: Option<&Schema>,
     mut timing: Timing,
 ) -> Result<(), Box<dyn Error>> {
+    let is_first = store.has_no_runs()?;
     let run_id = store.save(command, timing.started_at, logs, approved)?;
     timing.end_step("save to database");
-    store.save_timing(run_id, &timing)
+    store.save_timing(run_id, &timing)?;
+    if is_first {
+        eprint!("{}", store.welcome());
+    }
+    Ok(())
 }

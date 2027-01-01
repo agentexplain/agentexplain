@@ -16,7 +16,7 @@ const NO_TYPE: &str = "(no type)";
 const VALUE_TYPES: [&str; 6] = ["null", "true/false", "number", "text", "list", "object"];
 
 /// The shape of one log.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Shape {
     pub groups: BTreeMap<GroupKey, Group>,
     pub unreadable_lines: Vec<UnreadableLine>,
@@ -113,7 +113,7 @@ impl GroupKey {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Group {
     pub record_count: usize,
     pub fields: Fields,
