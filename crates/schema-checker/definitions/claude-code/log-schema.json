@@ -1,11 +1,6 @@
 {
   "agent": "claude-code",
   "checked_through": "2.1.358",
-  "checked": {
-    "2.1.357": { "logs": 1, "records": { "ai-title": 16, "api-request": 38, "api-request-blob": 13, "api-request-route": 20, "api-request-shape": 1, "assistant": 72, "atis-latch": 18, "attachment": 28, "call-started": 9, "data-flow-records": 71, "file-history-delta": 9, "file-history-snapshot": 34, "last-prompt": 17, "queue-operation": 70, "session-owner": 18, "system": 1, "tools-used": 5, "user": 51 } },
-    "2.1.357 or 2.1.358": { "logs": 1, "records": { "api-request-route": 2, "cost-state": 2, "last-prompt": 1, "mode": 1, "queue-operation": 2 } },
-    "2.1.358": { "logs": 3, "records": { "ai-title": 96, "api-request": 167, "api-request-blob": 78, "api-request-route": 105, "api-request-shape": 3, "assistant": 418, "atis-latch": 99, "attachment": 99, "call-started": 107, "cost-state": 4, "data-flow-records": 185, "declined-call": 1, "file-history-delta": 25, "file-history-snapshot": 98, "last-prompt": 99, "mode": 88, "queue-operation": 196, "session-owner": 99, "tools-used": 15, "user": 257 } }
-  },
   "record_types": {
     "ai-title": {
       "aiTitle": { "types": ["text"], "required": true, "first_seen": ["2.1.357"] },

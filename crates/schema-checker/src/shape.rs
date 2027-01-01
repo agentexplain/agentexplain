@@ -16,6 +16,8 @@ pub struct Shape {
     pub groups: BTreeMap<GroupKey, Group>,
     pub unreadable_lines: Vec<UnreadableLine>,
     pub line_count: usize,
+    /// The agent's own ID for the session, if any record gives it.
+    pub session_id: Option<String>,
 }
 
 /// Records are grouped by type and by the version that wrote them, because
@@ -24,6 +26,12 @@ pub struct Shape {
 pub struct GroupKey {
     pub record_type: Option<String>,
     pub versions: Versions,
+}
+
+impl GroupKey {
+    pub fn type_label(&self) -> String {
+        self.record_type.clone().unwrap_or("(no type)".to_string())
+    }
 }
 
 #[derive(Default)]
@@ -52,6 +60,9 @@ pub fn read_shape(log: impl BufRead, versions: &[Versions], names: &Names) -> io
         shape.line_count += 1;
         match line {
             Line::Record(record) => {
+                if shape.session_id.is_none() {
+                    shape.session_id = claude_code::session_id(&record);
+                }
                 let line_versions = line_versions.cloned().unwrap_or_default();
                 add_record(&mut shape, &record, line_versions, names);
             }

@@ -21,11 +21,12 @@ pub fn read_versions(log: impl BufRead) -> io::Result<Vec<Versions>> {
     Ok(work_out(named))
 }
 
+/// One version, or the possible ones separated by `|`.
 pub fn label(versions: &[String]) -> String {
     if versions.is_empty() {
         "unknown".to_string()
     } else {
-        versions.join(" or ")
+        versions.join("|")
     }
 }
 
@@ -80,7 +81,7 @@ mod tests {
 
         assert_eq!(
             labels,
-            ["1.0", "1.0", "1.0", "1.0", "1.0 or 2.0", "2.0", "2.0"]
+            ["1.0", "1.0", "1.0", "1.0", "1.0|2.0", "2.0", "2.0"]
         );
     }
 }

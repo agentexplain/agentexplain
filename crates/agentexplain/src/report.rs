@@ -50,7 +50,7 @@ pub fn draft_report(shapes: &[Shape], changes: &[String]) -> String {
 }
 
 fn group_report(key: &GroupKey, group: &Group) -> String {
-    let record_type = key.record_type.as_deref().unwrap_or("(no type)");
+    let record_type = key.type_label();
     let version = label(&key.versions);
     let mut report = format!(
         "{record_type}, version {version}: {} records\n",

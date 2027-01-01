@@ -7,4 +7,5 @@ publish = false
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 schema-checker = { path = "../schema-checker" }
