@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use crate::claude_code;
 use crate::lines::{Line, read_lines};
 use crate::names::Names;
-use crate::versions::Versions;
+use crate::versions::{Versions, between};
 
 /// The shape of one log.
 #[derive(Default)]
@@ -22,7 +22,7 @@ pub struct Shape {
 
 /// Records are grouped by type and by the version that wrote them, because
 /// one log can hold several versions.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GroupKey {
     pub record_type: Option<String>,
     pub versions: Versions,
@@ -44,27 +44,65 @@ pub struct Group {
 pub type Fields = BTreeMap<String, BTreeMap<&'static str, usize>>;
 
 /// Holds no text from the line, so it is always safe to print.
+#[derive(Clone)]
 pub struct UnreadableLine {
     pub line_number: usize,
     pub problem: &'static str,
 }
 
-/// `versions` comes from `read_versions` on the same log. Fails only if the
-/// file itself can't be read. A bad line is noted, and reading continues.
-pub fn read_shape(log: impl BufRead, versions: &[Versions], names: &Names) -> io::Result<Shape> {
-    let mut shape = Shape::default();
+/// Everything counted in one log, with every name as it was written. Which
+/// names are data is only known once all the logs have been read.
+#[derive(Default)]
+pub struct RawShape {
+    groups: BTreeMap<GroupKey, RawGroup>,
+    unreadable_lines: Vec<UnreadableLine>,
+    line_count: usize,
+    session_id: Option<String>,
+}
+
+#[derive(Default)]
+struct RawGroup {
+    record_count: usize,
+    /// Stands for the records themselves. Its names are their top-level fields.
+    record: Node,
+}
+
+/// All the values seen in one place, and what was inside them.
+#[derive(Default)]
+pub(crate) struct Node {
+    types: BTreeMap<&'static str, usize>,
+    pub(crate) names: BTreeMap<String, Node>,
+    pub(crate) items: Option<Box<Node>>,
+}
+
+/// Reads the log once. Fails only if the file itself can't be read. A bad line
+/// is noted, and reading continues.
+pub fn read_log(log: impl BufRead) -> io::Result<RawShape> {
+    let mut shape = RawShape::default();
+    let mut latest_version = None;
+    // Records that name no version, until the next version is known.
+    let mut waiting: BTreeMap<Option<String>, RawGroup> = BTreeMap::new();
+
     read_lines(log, |line| {
-        // A log still being written can have grown since its versions were
-        // read. New lines come from the latest version.
-        let line_versions = versions.get(shape.line_count).or(versions.last());
         shape.line_count += 1;
         match line {
             Line::Record(record) => {
                 if shape.session_id.is_none() {
                     shape.session_id = claude_code::session_id(&record);
                 }
-                let line_versions = line_versions.cloned().unwrap_or_default();
-                add_record(&mut shape, &record, line_versions, names);
+                let record_type = claude_code::record_type(&record);
+                let Some(version) = claude_code::version(&record) else {
+                    waiting.entry(record_type).or_default().add(record);
+                    return;
+                };
+                let versions = between(latest_version.as_ref(), Some(&version));
+                shape.add_waiting(&mut waiting, versions);
+                let key = GroupKey {
+                    record_type,
+                    versions: vec![version.clone()],
+                };
+                shape.groups.entry(key).or_default().add(record);
+                latest_version = Some(version);
             }
             Line::Unreadable(problem) => shape.unreadable_lines.push(UnreadableLine {
                 line_number: shape.line_count,
@@ -73,51 +111,121 @@ pub fn read_shape(log: impl BufRead, versions: &[Versions], names: &Names) -> io
             Line::Blank => {}
         }
     })?;
+    shape.add_waiting(&mut waiting, between(latest_version.as_ref(), None));
     Ok(shape)
 }
 
-fn add_record(shape: &mut Shape, record: &Map<String, Value>, versions: Versions, names: &Names) {
-    let key = GroupKey {
-        record_type: claude_code::record_type(record),
-        versions,
-    };
-    let group = shape.groups.entry(key).or_default();
-    group.record_count += 1;
-    add_object(&mut group.fields, "", record, names);
+impl RawShape {
+    fn add_waiting(
+        &mut self,
+        waiting: &mut BTreeMap<Option<String>, RawGroup>,
+        versions: Versions,
+    ) {
+        while let Some((record_type, group)) = waiting.pop_first() {
+            let key = GroupKey {
+                record_type,
+                versions: versions.clone(),
+            };
+            let total = self.groups.entry(key).or_default();
+            total.record_count += group.record_count;
+            total.record.merge(group.record);
+        }
+    }
+
+    /// The finished shape, with each field written as a path.
+    pub fn shape(&self, names: &Names) -> Shape {
+        let mut groups = BTreeMap::new();
+        for (key, raw) in &self.groups {
+            let mut fields = Fields::new();
+            add_names(&mut fields, "", &raw.record, names);
+            let group = Group {
+                record_count: raw.record_count,
+                fields,
+            };
+            groups.insert(key.clone(), group);
+        }
+        Shape {
+            groups,
+            unreadable_lines: self.unreadable_lines.clone(),
+            line_count: self.line_count,
+            session_id: self.session_id.clone(),
+        }
+    }
+
+    pub(crate) fn records(&self) -> impl Iterator<Item = &Node> {
+        self.groups.values().map(|group| &group.record)
+    }
 }
 
-fn add_object(fields: &mut Fields, path: &str, object: &Map<String, Value>, names: &Names) {
-    for (name, value) in object {
+impl RawGroup {
+    fn add(&mut self, record: Map<String, Value>) {
+        self.record_count += 1;
+        self.record.add_object(record);
+    }
+}
+
+impl Node {
+    fn add_object(&mut self, object: Map<String, Value>) {
+        for (name, value) in object {
+            self.names.entry(name).or_default().add_value(value);
+        }
+    }
+
+    fn add_value(&mut self, value: Value) {
+        *self.types.entry(type_name(&value)).or_default() += 1;
+        match value {
+            Value::Object(object) => self.add_object(object),
+            Value::Array(list) if !list.is_empty() => {
+                let items = self.items.get_or_insert_default();
+                for item in list {
+                    items.add_value(item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn merge(&mut self, other: Node) {
+        for (type_name, count) in other.types {
+            *self.types.entry(type_name).or_default() += count;
+        }
+        for (name, node) in other.names {
+            self.names.entry(name).or_default().merge(node);
+        }
+        if let Some(items) = other.items {
+            self.items.get_or_insert_default().merge(*items);
+        }
+    }
+}
+
+fn add_names(fields: &mut Fields, path: &str, node: &Node, names: &Names) {
+    for (name, child) in &node.names {
         match names {
             Names::Grouped(_) if claude_code::holds_tool_settings(path) => {
                 // Stop here: anything deeper belongs to the tool as well.
-                count(fields, &join(path, "*"), value);
+                add_types(fields, &join(path, "*"), child);
             }
             Names::Grouped(places) if places.contains(path) => {
-                add_value(fields, &join(path, "*"), value, names);
+                add_node(fields, &join(path, "*"), child, names);
             }
-            _ => add_value(fields, &join(path, name), value, names),
+            _ => add_node(fields, &join(path, name), child, names),
         }
     }
 }
 
-fn add_value(fields: &mut Fields, path: &str, value: &Value, names: &Names) {
-    count(fields, path, value);
-    match value {
-        Value::Object(object) => add_object(fields, path, object, names),
-        Value::Array(items) => {
-            let item_path = format!("{path}[]");
-            for item in items {
-                add_value(fields, &item_path, item, names);
-            }
-        }
-        _ => {}
+fn add_node(fields: &mut Fields, path: &str, node: &Node, names: &Names) {
+    add_types(fields, path, node);
+    add_names(fields, path, node, names);
+    if let Some(items) = &node.items {
+        add_node(fields, &format!("{path}[]"), items, names);
     }
 }
 
-fn count(fields: &mut Fields, path: &str, value: &Value) {
+fn add_types(fields: &mut Fields, path: &str, node: &Node) {
     let types = fields.entry(path.to_string()).or_default();
-    *types.entry(type_name(value)).or_default() += 1;
+    for (type_name, count) in &node.types {
+        *types.entry(type_name).or_default() += count;
+    }
 }
 
 pub fn join(object_path: &str, name: &str) -> String {
@@ -136,5 +244,43 @@ fn type_name(value: &Value) -> &'static str {
         Value::String(_) => "text",
         Value::Array(_) => "list",
         Value::Object(_) => "object",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::versions::label;
+
+    #[test]
+    fn a_record_without_a_version_gets_the_ones_around_it() {
+        let log = r#"{"type":"mode"}
+{"type":"user","version":"1.0"}
+{"type":"mode"}
+{"type":"user","version":"1.0"}
+{"type":"mode"}
+{"type":"user","version":"2.0"}
+{"type":"mode"}"#;
+        let shape = read_log(log.as_bytes()).unwrap().shape(&Names::AsWritten);
+        let mut counts = Vec::new();
+        for (key, group) in &shape.groups {
+            counts.push(format!(
+                "{} {} {}",
+                key.type_label(),
+                label(&key.versions),
+                group.record_count
+            ));
+        }
+
+        assert_eq!(
+            counts,
+            [
+                "mode 1.0 2",
+                "mode 1.0|2.0 1",
+                "mode 2.0 1",
+                "user 1.0 2",
+                "user 2.0 1"
+            ]
+        );
     }
 }

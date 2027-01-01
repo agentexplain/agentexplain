@@ -14,8 +14,7 @@ use clap::{Parser, Subcommand};
 use schema_checker::draft::{approved_data_names, describe_changes, draft_schema};
 use schema_checker::names::{Names, find_data_names};
 use schema_checker::schema::{self, Schema};
-use schema_checker::shape::{Shape, read_shape};
-use schema_checker::versions::read_versions;
+use schema_checker::shape::{RawShape, Shape, read_log};
 use store::{FileDetails, LogRead, Store};
 use timing::Timing;
 
@@ -65,7 +64,8 @@ fn main() -> ExitCode {
 fn show_shape(path: &Path, mut timing: Timing) -> Result<(), Box<dyn Error>> {
     let file = FileDetails::of(path)?;
     timing.end_step("get ready");
-    let shape = read_log(path, &Names::AsWritten, &mut timing)?;
+    let shape = read_log(open(path)?)?.shape(&Names::AsWritten);
+    timing.end_step("read the logs");
     print!("{}", report::shape_report(&shape));
     timing.end_step("print the report");
 
@@ -89,17 +89,17 @@ fn show_draft(folder: &Path, out: Option<&Path>, mut timing: Timing) -> Result<(
     }
     timing.end_step("get ready");
 
-    let mut places = approved_data_names(&approved);
+    let mut raw_shapes: Vec<RawShape> = Vec::new();
     for log in &logs {
-        find_data_names(open(log)?, &mut places)?;
+        raw_shapes.push(read_log(open(log)?)?);
     }
-    let names = Names::Grouped(places);
-    timing.end_step("find data names");
+    timing.end_step("read the logs");
 
-    let mut shapes = Vec::new();
-    for log in &logs {
-        shapes.push(read_log(log, &names, &mut timing)?);
-    }
+    let mut places = approved_data_names(&approved);
+    find_data_names(&raw_shapes, &mut places);
+    let names = Names::Grouped(places);
+    let shapes: Vec<Shape> = raw_shapes.iter().map(|raw| raw.shape(&names)).collect();
+    timing.end_step("group data names");
 
     let draft = draft_schema(&approved, &shapes);
     let changes = describe_changes(&approved, &draft);
@@ -135,14 +135,6 @@ fn find_logs(folder: &Path) -> io::Result<Vec<PathBuf>> {
     }
     logs.sort();
     Ok(logs)
-}
-
-fn read_log(path: &Path, names: &Names, timing: &mut Timing) -> io::Result<Shape> {
-    let versions = read_versions(open(path)?)?;
-    timing.end_step("work out versions");
-    let shape = read_shape(open(path)?, &versions, names)?;
-    timing.end_step("count records and keys");
-    Ok(shape)
 }
 
 /// Saves the run, then how long each step took, including the saving.

@@ -387,8 +387,7 @@ mod tests {
 
     use schema_checker::names::Names;
     use schema_checker::schema::{self, Key};
-    use schema_checker::shape::read_shape;
-    use schema_checker::versions::read_versions;
+    use schema_checker::shape::read_log;
 
     #[test]
     fn checking_a_growing_log_again_adds_only_what_is_new() {
@@ -405,8 +404,7 @@ mod tests {
 
         // The last check finds nothing new.
         for log in [first, &grown, &grown] {
-            let versions = read_versions(log.as_bytes()).unwrap();
-            let shape = read_shape(log.as_bytes(), &versions, &Names::AsWritten).unwrap();
+            let shape = read_log(log.as_bytes()).unwrap().shape(&Names::AsWritten);
             let log = LogRead {
                 agent: "claude-code",
                 path: Path::new("logs/a.jsonl"),

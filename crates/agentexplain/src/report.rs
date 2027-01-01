@@ -75,7 +75,7 @@ mod tests {
     use schema_checker::draft::{describe_changes, draft_schema};
     use schema_checker::names::{Names, find_data_names};
     use schema_checker::schema;
-    use schema_checker::shape::read_shape;
+    use schema_checker::shape::read_log;
 
     #[test]
     fn private_text_never_appears() {
@@ -86,7 +86,7 @@ mod tests {
 {"type":"assistant","message":{"content":[{"type":"tool_use","input":{"command":"SECRET"}}]}}
 {"type":"user","message":"SECRET
 "#;
-        let shape = read_shape(log.as_bytes(), &[], &Names::AsWritten).unwrap();
+        let shape = read_log(log.as_bytes()).unwrap().shape(&Names::AsWritten);
         let report = shape_report(&shape);
 
         assert!(!report.contains("SECRET"), "{report}");
@@ -101,9 +101,9 @@ mod tests {
 {"type":"file-history-snapshot","brandNew":{"SECRET.md":{"size":1},"SECRET":{"size":2}}}"#;
         let approved = schema::claude_code().unwrap();
         let mut places = BTreeSet::new();
-        find_data_names(log.as_bytes(), &mut places).unwrap();
-        let versions = vec![vec!["9.0.0".to_string()]];
-        let shape = read_shape(log.as_bytes(), &versions, &Names::Grouped(places)).unwrap();
+        let raw = read_log(log.as_bytes()).unwrap();
+        find_data_names(std::slice::from_ref(&raw), &mut places);
+        let shape = raw.shape(&Names::Grouped(places));
 
         let draft = draft_schema(&approved, &[shape]);
         let changes = describe_changes(&approved, &draft).join("\n");
