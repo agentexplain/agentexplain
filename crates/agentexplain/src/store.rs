@@ -13,6 +13,9 @@ use schema_checker::schema::Schema;
 use schema_checker::shape::{GroupKey, Shape, value_type};
 use schema_checker::versions::label;
 
+use crate::analyze::{AnalyzedLog, SavedUsage};
+use crate::cost_store::{self, LogRow};
+use crate::known_keys::KnownKeys;
 use crate::reading::{Place, SavedLog};
 use crate::timing::Timing;
 use crate::updates::{Design, bring_up_to_date};
@@ -23,8 +26,9 @@ const DESIGN: Design = Design {
     tables: &[
         include_str!("../database/tables/core.sql"),
         include_str!("../database/tables/schema.sql"),
+        include_str!("../database/tables/cost.sql"),
     ],
-    updates: &[],
+    updates: &[include_str!("../database/tables/updates/add-cost.sql")],
     views: include_str!("../database/views/views.sql"),
 };
 
@@ -64,10 +68,27 @@ impl FileDetails {
 pub struct LogRead<'a> {
     pub agent: &'a str,
     pub path: &'a Path,
+    pub is_subagent: bool,
     pub file: &'a FileDetails,
     pub shape: &'a Shape,
     pub lines_read: usize,
     pub place: &'a Place,
+}
+
+/// What a run worked out about a session's costs.
+pub struct Costs<'a> {
+    pub logs: &'a [AnalyzedLog],
+    /// Whose prices they are.
+    pub provider: &'a str,
+}
+
+/// The last time a command read a log.
+struct LastRead {
+    log_key: i64,
+    place: Place,
+    is_unchanged: bool,
+    is_current: bool,
+    session_id: Option<String>,
 }
 
 pub struct Store {
@@ -83,6 +104,11 @@ impl Store {
             fs::create_dir_all(folder)?;
         }
         Store::prepare(Connection::open(&path)?, path)
+    }
+
+    #[cfg(test)]
+    pub fn in_memory() -> Store {
+        Store::prepare(Connection::open_in_memory().unwrap(), PathBuf::new()).unwrap()
     }
 
     /// Shown once, when the first run is saved.
@@ -111,13 +137,15 @@ impl Store {
 
     /// Saves the run and every log it read, or nothing if any part fails.
     /// If the logs were compared with an approved schema, this also saves the
-    /// records and keys found in them. Returns the run's ID.
+    /// records and keys found in them. Costs are saved if there are any. Returns
+    /// the run's ID.
     pub fn save(
         &mut self,
         command: &str,
         started_at: SystemTime,
         logs: &[LogRead],
         approved: Option<&Approved>,
+        costs: Option<&Costs>,
     ) -> Result<i64, Box<dyn Error>> {
         let transaction = self.connection.transaction()?;
         let command_key: i64 = transaction.query_row(
@@ -135,14 +163,18 @@ impl Store {
         )?;
         let run_id = transaction.last_insert_rowid();
         let mut key_ids = KeyIds::new();
+        let mut known = KnownKeys::default();
         for log in logs {
             let keys = save_log(&transaction, run_id, log)?;
             if approved.is_some() {
-                save_counts_added(&transaction, &keys, log.shape, &mut key_ids)?;
+                save_counts_added(&transaction, &keys, log.shape, &mut key_ids, &mut known)?;
             }
         }
         if let Some(approved) = approved {
             update_approval(&transaction, run_id, approved)?;
+        }
+        if let Some(costs) = costs {
+            save_costs(&transaction, run_id, costs, &mut known)?;
         }
         transaction.commit()?;
         Ok(run_id)
@@ -154,9 +186,70 @@ impl Store {
         agent: &str,
         logs: &[(PathBuf, FileDetails)],
     ) -> Result<Vec<Option<SavedLog>>, Box<dyn Error>> {
+        let last_reads = self.last_reads("draft-schema", agent, logs)?;
         let mut shapes: BTreeMap<i64, Shape> = BTreeMap::new();
-        let mut log_keys = Vec::new();
-        let mut last_read = self.connection.prepare(
+        for last in last_reads.iter().flatten() {
+            let shape = Shape {
+                session_id: last.session_id.clone(),
+                ..Shape::default()
+            };
+            shapes.insert(last.log_key, shape);
+        }
+        if !shapes.is_empty() {
+            self.load_counts(&mut shapes)?;
+        }
+        let mut saved = Vec::new();
+        for last in last_reads {
+            saved.push(last.and_then(|last| {
+                Some(SavedLog {
+                    shape: shapes.remove(&last.log_key)?,
+                    is_current: last.is_current,
+                    is_unchanged: last.is_unchanged,
+                    place: last.place,
+                })
+            }));
+        }
+        Ok(saved)
+    }
+
+    /// For each log, what it used, if that was saved before.
+    pub fn saved_usage(
+        &self,
+        agent: &str,
+        logs: &[(PathBuf, FileDetails)],
+    ) -> Result<Vec<Option<SavedUsage>>, Box<dyn Error>> {
+        let mut saved = Vec::new();
+        for last in self.last_reads("analyze", agent, logs)? {
+            let Some(last) = last else {
+                saved.push(None);
+                continue;
+            };
+            let Some(session_id) = &last.session_id else {
+                saved.push(None);
+                continue;
+            };
+            let usage = cost_store::load(&self.connection, last.log_key, session_id)?;
+            // Early versions of `analyze` read logs without saving what they used.
+            let has_usage = !usage.responses.is_empty();
+            saved.push(Some(SavedUsage {
+                usage,
+                place: last.place,
+                is_current: last.is_current && has_usage,
+                is_unchanged: last.is_unchanged,
+            }));
+        }
+        Ok(saved)
+    }
+
+    /// Each feature has its own last read, because it is about what that feature
+    /// saved.
+    fn last_reads(
+        &self,
+        command: &str,
+        agent: &str,
+        logs: &[(PathBuf, FileDetails)],
+    ) -> Result<Vec<Option<LastRead>>, Box<dyn Error>> {
+        let mut query = self.connection.prepare(
             "SELECT l.agent_log_key, f.read_from_byte, f.read_to_byte, f.resume_byte, f.sha256,
                     f.file_size_bytes = ?3
                     AND f.file_modified_at = strftime('%Y-%m-%dT%H:%M:%SZ', ?4, 'unixepoch'),
@@ -172,53 +265,38 @@ impl Store {
                    FROM fact_log_read checked
                    JOIN runs USING (run_id)
                    WHERE checked.agent_log_key = l.agent_log_key
-                     AND command_name = 'draft-schema'
+                     AND command_name = ?6
                )",
         )?;
+        let mut last_reads = Vec::new();
         for (path, file) in logs {
-            let mut rows = last_read.query(params![
+            let mut rows = query.query(params![
                 agent,
                 plain_path(path),
                 i64::try_from(file.size_bytes)?,
                 unix_seconds(file.modified_at)?,
                 env!("CARGO_PKG_VERSION"),
+                command
             ])?;
             let Some(row) = rows.next()? else {
-                log_keys.push(None);
+                last_reads.push(None);
                 continue;
             };
-            let log_key: i64 = row.get(0)?;
             let resume: Option<i64> = row.get(3)?;
-            let place = Place {
-                from: u64::try_from(row.get::<_, i64>(1)?)?,
-                to: u64::try_from(row.get::<_, i64>(2)?)?,
-                resume: resume.map(u64::try_from).transpose()?,
-                sha256: row.get(4)?,
-            };
-            let is_unchanged: bool = row.get(5)?;
-            let shape = Shape {
+            last_reads.push(Some(LastRead {
+                log_key: row.get(0)?,
+                place: Place {
+                    from: u64::try_from(row.get::<_, i64>(1)?)?,
+                    to: u64::try_from(row.get::<_, i64>(2)?)?,
+                    resume: resume.map(u64::try_from).transpose()?,
+                    sha256: row.get(4)?,
+                },
+                is_unchanged: row.get(5)?,
                 session_id: row.get(6)?,
-                ..Shape::default()
-            };
-            shapes.insert(log_key, shape);
-            log_keys.push(Some((log_key, row.get(7)?, is_unchanged, place)));
-        }
-        if !shapes.is_empty() {
-            self.load_counts(&mut shapes)?;
-        }
-        let mut saved = Vec::new();
-        for log in log_keys {
-            saved.push(log.and_then(|(log_key, is_current, is_unchanged, place)| {
-                let shape = shapes.remove(&log_key)?;
-                Some(SavedLog {
-                    shape,
-                    is_current,
-                    is_unchanged,
-                    place,
-                })
+                is_current: row.get(7)?,
             }));
         }
-        Ok(saved)
+        Ok(last_reads)
     }
 
     /// Fills in the saved records and keys of these logs, by log key.
@@ -345,10 +423,11 @@ fn save_log(
         |row| row.get(0),
     )?;
     let log_key: i64 = transaction.query_row(
-        "INSERT INTO dim_agent_log (agent_key, file_name, file_path) VALUES (?1, ?2, ?3)
+        "INSERT INTO dim_agent_log (agent_key, file_name, file_path, is_subagent)
+         VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT (agent_key, file_path) DO UPDATE SET file_path = excluded.file_path
          RETURNING agent_log_key",
-        params![agent, file_name, path],
+        params![agent, file_name, path, log.is_subagent],
         |row| row.get(0),
     )?;
 
@@ -380,12 +459,54 @@ fn save_log(
     })
 }
 
+/// A log that wasn't read can still have changes: a subagent's prompt may only be
+/// known once the session's own log has been read further.
+fn save_costs(
+    transaction: &Transaction,
+    run_id: i64,
+    costs: &Costs,
+    known: &mut KnownKeys,
+) -> Result<(), Box<dyn Error>> {
+    for log in costs.logs {
+        // Without a session there is nothing to save it under.
+        let Some(session_id) = &log.usage.session_id else {
+            continue;
+        };
+        let row = transaction.query_row(
+            "SELECT l.agent_key, s.session_key, l.agent_log_key, l.is_subagent
+             FROM dim_agent_log l
+             JOIN dim_session s ON s.agent_key = l.agent_key AND s.agent_session_id = ?2
+             WHERE l.file_path = ?1",
+            params![plain_path(&log.path), session_id],
+            |row| {
+                Ok(LogRow {
+                    run: run_id,
+                    agent: row.get(0)?,
+                    session: row.get(1)?,
+                    log: row.get(2)?,
+                    is_subagent: row.get(3)?,
+                })
+            },
+        )?;
+        cost_store::save(
+            transaction,
+            &row,
+            &log.usage,
+            &log.saved,
+            costs.provider,
+            known,
+        )?;
+    }
+    Ok(())
+}
+
 /// Saves how the counts for one log changed since it was last checked.
 fn save_counts_added<'a>(
     transaction: &Transaction,
     keys: &LogKeys,
     shape: &'a Shape,
     key_ids: &mut KeyIds<'a>,
+    known: &mut KnownKeys,
 ) -> Result<(), Box<dyn Error>> {
     let mut records: Counts = BTreeMap::new();
     let mut keys_found: Counts = BTreeMap::new();
@@ -396,22 +517,10 @@ fn save_counts_added<'a>(
          RETURNING key_id",
     )?;
     for (group_key, group) in &shape.groups {
-        let version_key: i64 = transaction.query_row(
-            "INSERT INTO dim_agent_version (agent_key, agent_version) VALUES (?1, ?2)
-             ON CONFLICT (agent_key, agent_version)
-             DO UPDATE SET agent_version = excluded.agent_version
-             RETURNING agent_version_key",
-            params![keys.agent, label(&group_key.versions)],
-            |row| row.get(0),
-        )?;
-        let record_type_key: i64 = transaction.query_row(
-            "INSERT INTO dim_record_type (agent_key, record_type) VALUES (?1, ?2)
-             ON CONFLICT (agent_key, record_type)
-             DO UPDATE SET record_type = excluded.record_type
-             RETURNING record_type_key",
-            params![keys.agent, group_key.type_label()],
-            |row| row.get(0),
-        )?;
+        let version = label(&group_key.versions);
+        let version_key = known.version(transaction, keys.agent, version)?;
+        let record_type = group_key.type_label();
+        let record_type_key = known.record_type(transaction, keys.agent, record_type)?;
         let count = i64::try_from(group.record_count)?;
         records.insert((version_key, record_type_key), count);
 
@@ -610,6 +719,7 @@ mod tests {
             let log = LogRead {
                 agent: "claude-code",
                 path: Path::new("logs/a.jsonl"),
+                is_subagent: false,
                 file: &FileDetails {
                     size_bytes: 1,
                     modified_at: UNIX_EPOCH,
@@ -620,7 +730,7 @@ mod tests {
             };
             let now = SystemTime::now();
             store
-                .save("draft-schema", now, &[log], Some(&unchanged))
+                .save("draft-schema", now, &[log], Some(&unchanged), None)
                 .unwrap();
         }
 
@@ -692,7 +802,7 @@ mod tests {
             };
             let now = SystemTime::now();
             store
-                .save("draft-schema", now, &[], Some(&approved))
+                .save("draft-schema", now, &[], Some(&approved), None)
                 .unwrap();
             assert_eq!(
                 lines(&store, status),
@@ -707,7 +817,7 @@ mod tests {
         // Undoing the approval makes the key wait again.
         let now = SystemTime::now();
         store
-            .save("draft-schema", now, &[], Some(&unchanged))
+            .save("draft-schema", now, &[], Some(&unchanged), None)
             .unwrap();
         assert_eq!(lines(&store, status), waiting);
         assert_eq!(

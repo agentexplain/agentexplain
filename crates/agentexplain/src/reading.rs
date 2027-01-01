@@ -1,7 +1,7 @@
 //! Reads logs, and only the new part of a log that has grown.
 
 use std::fs::File;
-use std::io::{self, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::sync::Mutex;
 use std::thread;
@@ -25,8 +25,8 @@ pub struct SavedLog {
 pub struct Place {
     pub from: u64,
     pub to: u64,
-    /// Where to start next time: the last line that names its version. New
-    /// lines can change which version the lines after it came from.
+    /// Where to start next time. Each feature decides: it is the last line that
+    /// later lines can't change the meaning of.
     pub resume: Option<u64>,
     /// The hash of everything from the start of the log up to `to`.
     pub sha256: String,
@@ -47,14 +47,30 @@ pub struct WaitingLog<'a> {
     pub reading: &'a mut Option<Reading>,
 }
 
-/// Reads several logs at the same time, one on each processor core.
 pub fn read_together(waiting: Vec<WaitingLog>) -> io::Result<()> {
+    at_the_same_time(waiting, |log| {
+        if let Some(saved) = log.saved {
+            *log.reading = read_rest(File::open(log.path)?, &saved.place)?;
+        }
+        if log.reading.is_none() {
+            *log.saved = None;
+            *log.reading = Some(read_all(File::open(log.path)?)?);
+        }
+        Ok(())
+    })
+}
+
+/// Does this work for several logs at the same time, one on each processor core.
+pub fn at_the_same_time<Log: Send>(
+    logs: Vec<Log>,
+    work: impl Fn(Log) -> io::Result<()> + Sync,
+) -> io::Result<()> {
     let cores = thread::available_parallelism().map_or(1, |count| count.get());
-    let thread_count = cores.min(waiting.len());
-    let queue = Mutex::new(waiting);
+    let thread_count = cores.min(logs.len());
+    let queue = Mutex::new(logs);
     thread::scope(|scope| {
         let threads: Vec<_> = (0..thread_count)
-            .map(|_| scope.spawn(|| read_from_queue(&queue)))
+            .map(|_| scope.spawn(|| work_through(&queue, &work)))
             .collect();
         for thread in threads {
             match thread.join() {
@@ -67,7 +83,10 @@ pub fn read_together(waiting: Vec<WaitingLog>) -> io::Result<()> {
 }
 
 /// Takes one log after another until none are left.
-fn read_from_queue(queue: &Mutex<Vec<WaitingLog>>) -> io::Result<()> {
+fn work_through<Log>(
+    queue: &Mutex<Vec<Log>>,
+    work: impl Fn(Log) -> io::Result<()>,
+) -> io::Result<()> {
     loop {
         let next = match queue.lock() {
             Ok(mut waiting) => waiting.pop(),
@@ -76,19 +95,14 @@ fn read_from_queue(queue: &Mutex<Vec<WaitingLog>>) -> io::Result<()> {
         let Some(log) = next else {
             return Ok(());
         };
-        if let Some(saved) = log.saved {
-            *log.reading = read_rest(File::open(log.path)?, &saved.place)?;
-        }
-        if log.reading.is_none() {
-            *log.saved = None;
-            *log.reading = Some(read_all(File::open(log.path)?)?);
-        }
+        work(log)?;
     }
 }
 
 pub fn read_all(log: impl Read) -> io::Result<Reading> {
     let mut log = HashingReader::new(log);
     let raw = read_log(BufReader::new(&mut log))?;
+    // New lines can change which version the lines after this one came from.
     let place = log.place(0, raw.last_version_at());
     Ok(Reading {
         raw,
@@ -100,35 +114,73 @@ pub fn read_all(log: impl Read) -> io::Result<Reading> {
 /// Reads from where the last read can be continued. Returns nothing if the
 /// part read before has changed, because then all of it must be read again.
 fn read_rest(log: impl Read, last: &Place) -> io::Result<Option<Reading>> {
-    let Some(from) = last.resume else {
+    let Some(mut rest) = Rest::find(log, last)? else {
         return Ok(None);
     };
-    let Some(overlap_length) = last.to.checked_sub(from) else {
-        return Ok(None);
-    };
-    let mut log = HashingReader::new(log);
-    let skipped = log.by_ref().take(from);
-    io::copy(
-        &mut BufReader::with_capacity(64 * 1024, skipped),
-        &mut io::sink(),
-    )?;
-    let mut overlap = Vec::new();
-    log.by_ref()
-        .take(overlap_length)
-        .read_to_end(&mut overlap)?;
-    if log.count != last.to || log.sha256() != last.sha256 {
-        return Ok(None);
-    }
-
-    let already_saved = read_log(overlap.as_slice())?;
-    let raw = read_log(BufReader::new(overlap.as_slice().chain(&mut log)))?;
-    let resume = raw.last_version_at().map(|position| from + position);
-    let place = log.place(from, resume);
+    let already_saved = read_log(rest.read_before.as_slice())?;
+    let raw = read_log(rest.reader())?;
+    let resume = raw.last_version_at().map(|position| rest.from + position);
     Ok(Some(Reading {
         raw,
-        place,
+        place: rest.place(resume),
         already_saved: Some(already_saved),
     }))
+}
+
+/// A log from the place where its last read can be continued. What is counted in
+/// it is up to each feature.
+pub struct Rest<R> {
+    log: HashingReader<R>,
+    /// The byte to continue from, and how many lines come before it.
+    pub from: u64,
+    pub lines_before: usize,
+    /// What was already read after that byte, and has to be read again.
+    read_before: Vec<u8>,
+}
+
+impl<R: Read> Rest<R> {
+    /// Returns nothing if the part read before has changed, or if the last read
+    /// left no place to continue from.
+    pub fn find(log: R, last: &Place) -> io::Result<Option<Rest<R>>> {
+        let Some(from) = last.resume else {
+            return Ok(None);
+        };
+        let Some(length) = last.to.checked_sub(from) else {
+            return Ok(None);
+        };
+        let mut log = HashingReader::new(log);
+        let mut lines_before = 0;
+        let mut skipped = BufReader::with_capacity(64 * 1024, log.by_ref().take(from));
+        loop {
+            let part = skipped.fill_buf()?;
+            if part.is_empty() {
+                break;
+            }
+            lines_before += part.iter().filter(|byte| **byte == b'\n').count();
+            let length = part.len();
+            skipped.consume(length);
+        }
+        let mut read_before = Vec::new();
+        log.by_ref().take(length).read_to_end(&mut read_before)?;
+        if log.count != last.to || log.sha256() != last.sha256 {
+            return Ok(None);
+        }
+        Ok(Some(Rest {
+            log,
+            from,
+            lines_before,
+            read_before,
+        }))
+    }
+
+    pub fn reader(&mut self) -> impl BufRead {
+        BufReader::new(self.read_before.as_slice().chain(&mut self.log))
+    }
+
+    /// Ask after reading to the end.
+    pub fn place(&self, resume: Option<u64>) -> Place {
+        self.log.place(self.from, resume)
+    }
 }
 
 /// Hashes everything that is read through it.

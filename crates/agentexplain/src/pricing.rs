@@ -5,12 +5,13 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use crate::session::{Response, Totals};
+use crate::session::{Cost, LogUsage, Response, Totals};
 
 const ANTHROPIC: &str = include_str!("../prices/anthropic.json");
 
 #[derive(Deserialize)]
 pub struct PriceList {
+    pub provider: String,
     pub source: String,
     pub checked_on: String,
     models: BTreeMap<String, ModelPrices>,
@@ -73,29 +74,45 @@ pub fn anthropic() -> Result<PriceList, serde_json::Error> {
     serde_json::from_str(ANTHROPIC)
 }
 
+/// Adds up these responses in groups, such as by model or by prompt. `group`
+/// says which group a response is in, like `GROUP BY` in SQL.
+pub fn totals_by<'a, Group: Ord>(
+    responses: impl IntoIterator<Item = &'a Response>,
+    group: impl Fn(&'a Response) -> Group,
+) -> BTreeMap<Group, Totals> {
+    let mut groups: BTreeMap<Group, Totals> = BTreeMap::new();
+    for response in responses {
+        let total = groups.entry(group(response)).or_default();
+        total.responses += 1;
+        total.tokens.add(&response.tokens);
+        match response.cost.as_ref().and_then(|cost| cost.dollars) {
+            Some(dollars) => total.dollars += dollars,
+            None => total.unpriced += 1,
+        }
+        match response.milliseconds() {
+            Some(milliseconds) => total.milliseconds += milliseconds,
+            None => total.untimed += 1,
+        }
+    }
+    groups
+}
+
 impl PriceList {
-    /// Adds up these responses in groups, such as by model or by prompt. `group`
-    /// says which group a response is in, like `GROUP BY` in SQL.
-    pub fn totals_by<'a, Group: Ord>(
-        &self,
-        responses: impl IntoIterator<Item = &'a Response>,
-        group: impl Fn(&'a Response) -> Group,
-    ) -> BTreeMap<Group, Totals> {
-        let mut groups: BTreeMap<Group, Totals> = BTreeMap::new();
-        for response in responses {
-            let total = groups.entry(group(response)).or_default();
-            total.responses += 1;
-            total.tokens.add(&response.tokens);
-            match self.dollars(response) {
-                Some(dollars) => total.dollars += dollars,
-                None => total.unpriced += 1,
-            }
-            match response.milliseconds() {
-                Some(milliseconds) => total.milliseconds += milliseconds,
-                None => total.untimed += 1,
+    /// Works out the cost of each response that doesn't have one. A cost that was
+    /// saved before is kept, so it doesn't change when prices do.
+    pub fn price(&self, log: &mut LogUsage) {
+        for response in log.responses.values_mut() {
+            let is_known = response
+                .cost
+                .as_ref()
+                .is_some_and(|cost| cost.dollars.is_some());
+            if !is_known {
+                response.cost = Some(Cost {
+                    dollars: self.dollars(response),
+                    prices_checked_on: self.checked_on.clone(),
+                });
             }
         }
-        groups
     }
 
     /// What one response would have cost at API rates. None if there is no price
@@ -168,6 +185,8 @@ mod tests {
             requested_at: None,
             ended_at: None,
             prompt: None,
+            agent_version: None,
+            cost: None,
         }
     }
 
@@ -213,7 +232,11 @@ mod tests {
 
         // A model we have no price for is counted, and never treated as free.
         let unknown = a_million_of_each("claude-not-priced");
-        let costs = prices.totals_by([&unknown, &standard], |response| response.model.as_str());
+        let mut log = LogUsage::default();
+        log.responses.insert("a".to_string(), unknown);
+        log.responses.insert("b".to_string(), standard);
+        prices.price(&mut log);
+        let costs = totals_by(log.responses.values(), |response| response.model.as_str());
         assert_eq!(costs["claude-not-priced"].unpriced, 1);
         assert_eq!(costs["claude-opus-5-6"].unpriced, 0);
     }

@@ -72,10 +72,8 @@ fn waiting(logs: &[LogUsage], calls: &[&ToolCall]) -> u64 {
         }
     }
     let mut all = busy.clone();
-    for prompt in logs.iter().flat_map(|log| &log.prompts) {
-        if let Some(idle_since) = prompt.idle_since {
-            all.push((idle_since, prompt.sent_at));
-        }
+    if let Some(session) = logs.first() {
+        all.extend(before_prompts(session));
     }
     for call in calls {
         if let (Some(ready), Some(started)) = (call.ready_at, call.started_at) {
@@ -83,6 +81,22 @@ fn waiting(logs: &[LogUsage], calls: &[&ToolCall]) -> u64 {
         }
     }
     covered(all) - covered(busy)
+}
+
+/// From the last thing that ended before each prompt, to the prompt.
+fn before_prompts(session: &LogUsage) -> Vec<Span> {
+    let responses = session.responses.values().filter_map(|one| one.ended_at);
+    let tools = session.tool_calls.values().filter_map(|call| call.ended_at);
+    let mut ends: Vec<u64> = responses.chain(tools).collect();
+    ends.sort();
+    let mut spans = Vec::new();
+    for prompt in &session.prompts {
+        let ended_before = ends.partition_point(|end| *end <= prompt.sent_at);
+        if let Some(last) = ended_before.checked_sub(1) {
+            spans.push((ends[last], prompt.sent_at));
+        }
+    }
+    spans
 }
 
 /// How much time these cover together. Where some overlap, it counts once.

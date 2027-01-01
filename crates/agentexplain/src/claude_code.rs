@@ -6,10 +6,12 @@ use std::fs;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 
+use schema_checker::lines::{Line, read_lines};
 use schema_checker::semantic::Inputs;
 use serde_json::Value;
 
-use crate::session::{AgentFigure, AgentModelFigure, LogUsage, Prompt, Response, Tokens};
+use crate::session::{AgentFigure, AgentModelFigure, LogUsage, Problem, Prompt, Response, Tokens};
+use crate::times::milliseconds;
 
 /// The calculations in the semantic layer that this code reads for.
 pub const METRICS: [&str; 8] = [
@@ -68,26 +70,57 @@ pub fn started_by(subagent_log: &Path) -> Option<String> {
     text(&details, "/toolUseId")
 }
 
+/// Whether this log belongs to a subagent.
+pub fn is_subagent(log: &Path) -> bool {
+    let folder = log.parent().and_then(Path::file_name);
+    folder.is_some_and(|name| name == "subagents")
+}
+
 /// Reads line by line. Fails only if the file itself can't be read.
 pub fn read_usage(log: impl BufRead, inputs: &Inputs) -> io::Result<LogUsage> {
-    let mut usage = LogUsage::default();
+    continue_usage(log, inputs, LogUsage::default(), 0)
+}
+
+/// Reads on from the line of the last prompt, which starts at byte `from`.
+/// `lines_before` is how many lines come before it. Everything after that line
+/// is read again, because it may not have been finished.
+pub fn read_on(
+    log: impl BufRead,
+    inputs: &Inputs,
+    mut saved: LogUsage,
+    from: u64,
+    lines_before: usize,
+) -> io::Result<LogUsage> {
+    saved.prompts.pop();
+    let read_again = Some(saved.prompts.len());
+    saved
+        .responses
+        .retain(|_, response| response.prompt != read_again);
+    saved.tool_calls.retain(|_, call| call.prompt != read_again);
+    saved.problems.retain(|line, _| *line <= lines_before);
+    saved.line_count = lines_before;
+    continue_usage(log, inputs, saved, from)
+}
+
+fn continue_usage(
+    log: impl BufRead,
+    inputs: &Inputs,
+    mut usage: LogUsage,
+    from: u64,
+) -> io::Result<LogUsage> {
     let mut latest_time = 0;
     // When the latest request was sent, until a response answers it.
     let mut waiting_request = None;
-    // When the latest response or tool result ended.
-    let mut idle_since = None;
-    for line in log.split(b'\n') {
-        let line = line?;
+    read_lines(log, |line, start| {
         usage.line_count += 1;
-        if line.trim_ascii().is_empty() {
-            continue;
-        }
-        // The parser's own error is dropped because it can quote the line.
-        let record: Value = serde_json::from_slice(&line).unwrap_or_default();
-        if !record.is_object() {
-            usage.unreadable_lines.push(usage.line_count);
-            continue;
-        }
+        let record = match line {
+            Line::Record(record) => Value::Object(record),
+            Line::Blank => return,
+            Line::Unreadable(_) => {
+                usage.problems.insert(usage.line_count, Problem::Unreadable);
+                return;
+            }
+        };
         if usage.session_id.is_none() {
             usage.session_id = text(&record, "/sessionId");
         }
@@ -101,15 +134,14 @@ pub fn read_usage(log: impl BufRead, inputs: &Inputs) -> io::Result<LogUsage> {
             if inputs.find(PROMPT_IS_AUTOMATIC, &record) != Some(&Value::Bool(true)) {
                 usage.prompts.push(Prompt {
                     sent_at,
-                    idle_since,
                     is_canceled: false,
                 });
+                usage.last_prompt_at = Some(from + start);
             }
         } else if inputs.is_in(TOOL_ENDED_AT, record_type) {
             let ended_at = time_of(TOOL_ENDED_AT, &record, inputs);
             for id in tool_call_ids(&record, inputs) {
                 usage.tool_calls.entry(id).or_default().ended_at = ended_at;
-                idle_since = ended_at.or(idle_since);
             }
             if is_cancellation(&record)
                 && let Some(prompt) = usage.prompts.last_mut()
@@ -125,8 +157,8 @@ pub fn read_usage(log: impl BufRead, inputs: &Inputs) -> io::Result<LogUsage> {
             waiting_request = time_of(REQUEST_SENT_AT, &record, inputs);
         } else if inputs.is_in(RESPONSE_ID, record_type) {
             let Some((id, mut response)) = read_response(&record, inputs) else {
-                usage.incomplete_rows += 1;
-                continue;
+                usage.problems.insert(usage.line_count, Problem::Incomplete);
+                return;
             };
             // The log is in order, so a response belongs to the latest prompt.
             response.prompt = usage.prompts.len().checked_sub(1);
@@ -135,7 +167,6 @@ pub fn read_usage(log: impl BufRead, inputs: &Inputs) -> io::Result<LogUsage> {
                 call.prompt = response.prompt;
                 call.ready_at = call.ready_at.or(response.ended_at);
             }
-            idle_since = response.ended_at.or(idle_since);
             // One response can be saved as several rows that repeat its counts, so
             // a later row replaces an earlier one and is never added to it.
             response.requested_at = match usage.responses.get(&id) {
@@ -147,6 +178,9 @@ pub fn read_usage(log: impl BufRead, inputs: &Inputs) -> io::Result<LogUsage> {
             // The agent's figure has no time of its own.
             usage.agent_figure = read_figure(&record, inputs, latest_time);
         }
+    })?;
+    if let Some(problem @ Problem::Unreadable) = usage.problems.get_mut(&usage.line_count) {
+        *problem = Problem::Unfinished;
     }
     Ok(usage)
 }
@@ -183,6 +217,8 @@ fn read_response(record: &Value, inputs: &Inputs) -> Option<(String, Response)> 
         requested_at: None,
         prompt: None,
         ended_at: time_of(RESPONSE_SAVED_AT, record, inputs),
+        agent_version: text(record, "/version"),
+        cost: None,
     };
     Some((words(RESPONSE_ID)?.to_string(), response))
 }
@@ -223,37 +259,6 @@ fn time_of(concept: &str, record: &Value, inputs: &Inputs) -> Option<u64> {
 
 fn text(value: &Value, path: &str) -> Option<String> {
     Some(value.pointer(path)?.as_str()?.to_string())
-}
-
-/// Turns a time like 2026-12-24T18:07:32.883Z into milliseconds since 1970,
-/// which is how `startTime` is written. Gives nothing for any other form.
-fn milliseconds(time: &str) -> Option<u64> {
-    let (date, clock) = time.strip_suffix('Z')?.split_once('T')?;
-    let [year, month, day] = numbers(date.split('-'))?;
-    let [hour, minute, second, millisecond] = numbers(clock.split([':', '.']))?;
-    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-
-    let is_leap = |year: u64| year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let february = if is_leap(year) { 29 } else { 28 };
-    let months = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    let mut days = day - 1;
-    for earlier_year in 1970..year {
-        days += if is_leap(earlier_year) { 366 } else { 365 };
-    }
-    for (length, _) in months.into_iter().zip(1..month) {
-        days += length;
-    }
-    Some((((days * 24 + hour) * 60 + minute) * 60 + second) * 1000 + millisecond)
-}
-
-/// Exactly `COUNT` numbers, or nothing.
-fn numbers<'a, const COUNT: usize>(parts: impl Iterator<Item = &'a str>) -> Option<[u64; COUNT]> {
-    let numbers: Option<Vec<u64>> = parts
-        .map(|part| part.parse::<u32>().ok().map(u64::from))
-        .collect();
-    numbers?.try_into().ok()
 }
 
 #[cfg(test)]
@@ -297,21 +302,5 @@ mod tests {
         ];
         let inputs = semantic::claude_code(&METRICS).unwrap();
         assert_eq!(inputs.concepts().collect::<BTreeSet<_>>(), read.into());
-    }
-
-    #[test]
-    fn a_time_becomes_milliseconds_since_1970() {
-        assert_eq!(milliseconds("1970-01-01T00:00:00.000Z"), Some(0));
-        // The day after a leap day.
-        assert_eq!(
-            milliseconds("2024-03-01T00:00:00.000Z"),
-            Some(1_709_251_200_000)
-        );
-        assert_eq!(
-            milliseconds("2026-12-24T18:07:32.883Z"),
-            Some(1_798_135_652_883)
-        );
-        assert_eq!(milliseconds("2026-12-24T18:07:32+01:00"), None);
-        assert_eq!(milliseconds("yesterday"), None);
     }
 }
