@@ -1,12 +1,35 @@
 {
   "agent": "claude-code",
   "mappings": {
+    "prompt.sent_at": [{ "record_type": "user", "key": "sentAtMs" }],
+    "prompt.is_automatic": [{ "record_type": "user", "key": "isMeta" }],
+    "request.sent_at": [{ "record_type": "api-request", "key": "timestamp" }],
     "response.id": [{ "record_type": "assistant", "key": "message.id" }],
+    "response.saved_at": [{ "record_type": "assistant", "key": "timestamp" }],
+    "response.speed": [{ "record_type": "assistant", "key": "message.usage.speed" }],
+    "response.region": [{ "record_type": "assistant", "key": "message.usage.inference_geo" }],
+    "response.web_searches": [{ "record_type": "assistant", "key": "message.usage.server_tool_use.web_search_requests" }],
+    "tool_call.id": [
+      { "record_type": "assistant", "key": "message.content[].id" },
+      { "record_type": "call-started", "key": "toolUseId" },
+      { "record_type": "user", "key": "message.content[].tool_use_id" }
+    ],
+    "tool_call.started_at": [{ "record_type": "call-started", "key": "timestamp" }],
+    "tool_call.ended_at": [{ "record_type": "user", "key": "timestamp" }],
     "model.name": [{ "record_type": "assistant", "key": "message.model" }],
     "token_usage.input": [{ "record_type": "assistant", "key": "message.usage.input_tokens" }],
     "token_usage.output": [{ "record_type": "assistant", "key": "message.usage.output_tokens" }],
     "token_usage.cache_read": [{ "record_type": "assistant", "key": "message.usage.cache_read_input_tokens" }],
     "token_usage.cache_write_5m": [{ "record_type": "assistant", "key": "message.usage.cache_creation.ephemeral_5m_input_tokens" }],
-    "token_usage.cache_write_1h": [{ "record_type": "assistant", "key": "message.usage.cache_creation.ephemeral_1h_input_tokens" }]
+    "token_usage.cache_write_1h": [{ "record_type": "assistant", "key": "message.usage.cache_creation.ephemeral_1h_input_tokens" }],
+    "agent_figure.counted_from": [{ "record_type": "cost-state", "key": "startTime" }],
+    "agent_figure.cost": [{ "record_type": "cost-state", "key": "totalCostUSD" }],
+    "agent_figure.response_time": [{ "record_type": "cost-state", "key": "totalAPIDurationWithoutRetries" }],
+    "agent_figure.model_cost": [{ "record_type": "cost-state", "key": "modelUsage.*.costUSD" }],
+    "agent_figure.model_input": [{ "record_type": "cost-state", "key": "modelUsage.*.inputTokens" }],
+    "agent_figure.model_output": [{ "record_type": "cost-state", "key": "modelUsage.*.outputTokens" }],
+    "agent_figure.model_cache_read": [{ "record_type": "cost-state", "key": "modelUsage.*.cacheReadInputTokens" }],
+    "agent_figure.model_cache_write_5m": [{ "record_type": "cost-state", "key": "modelUsage.*.cacheCreationEphemeral5mInputTokens" }],
+    "agent_figure.model_cache_write_1h": [{ "record_type": "cost-state", "key": "modelUsage.*.cacheCreationEphemeral1hInputTokens" }]
   }
 }

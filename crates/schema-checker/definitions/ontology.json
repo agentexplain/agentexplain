@@ -1,10 +1,43 @@
 {
   "concepts": {
+    "prompt": {
+      "definition": "Something a person asked for. It can lead to several responses.",
+      "properties": {
+        "sent_at": "When the person sent it. Use it to tell which responses came from which prompt. Don't measure working time from it, because that would include waiting for the person, such as to approve a command or reopen the session.",
+        "is_automatic": "Whether the agent wrote it instead of the person, such as for a slash command. If so, it isn't counted as a prompt."
+      },
+      "limitations": [
+        "The time between the last response and sent_at covers everything the person did: reading, typing, other work, sleeping. The log doesn't tell these apart, so it must never be shown as time spent working."
+      ]
+    },
+    "request": {
+      "definition": "One call to a model, asking for one response.",
+      "properties": {
+        "sent_at": "When it was sent. This is the trusted start for measuring how long a response took, because no time spent waiting for the person comes after it."
+      }
+    },
     "response": {
       "definition": "One answer from a model. A log can save it as several records.",
       "properties": {
-        "id": "Identifies the response. Records with the same id belong to the same response."
+        "id": "Identifies the response. Records with the same id belong to the same response.",
+        "saved_at": "When a record of it was saved. The time of its last record is when the response ended.",
+        "speed": "Whether it used fast mode, which has its own prices.",
+        "region": "Where it was processed. Keeping it in the US raises the price of its tokens.",
+        "web_searches": "How many web searches it made. Each one is charged on top of the tokens."
       }
+    },
+    "tool_call": {
+      "definition": "A response asking for a tool to be run. Some tool calls start a subagent, which has its own log.",
+      "properties": {
+        "id": "Identifies the tool call. A subagent is traced back to its prompt through the tool call that started it.",
+        "started_at": "When the tool began to run.",
+        "ended_at": "When its result was saved."
+      },
+      "limitations": [
+        "started_at is missing for about 3 in 10 tool calls in the sessions checked, including every one made by a subagent. Nothing says why, so their running time isn't known.",
+        "A tool call can be ready before it starts. That gap can be the person deciding whether to approve it, or the call waiting for another tool. The log doesn't say which.",
+        "ended_at is when the result was saved, which can be slightly after the tool finished."
+      ]
     },
     "model": {
       "definition": "The AI model that wrote a response.",
@@ -21,9 +54,26 @@
         "cache_write_5m": "Tokens saved to the cache for 5 minutes.",
         "cache_write_1h": "Tokens saved to the cache for 1 hour."
       }
+    },
+    "agent_figure": {
+      "definition": "The agent's own running total of cost and time. Use it only to check ours. It is saved now and then, often covers only part of a session, and includes calls that aren't saved in the log.",
+      "properties": {
+        "counted_from": "When the running total started. Anything earlier isn't in it.",
+        "cost": "The total cost in US dollars.",
+        "response_time": "The total time spent on responses, without failed attempts.",
+        "model_cost": "The cost for one model.",
+        "model_input": "The input tokens for one model.",
+        "model_output": "The output tokens for one model.",
+        "model_cache_read": "The tokens read from the cache for one model.",
+        "model_cache_write_5m": "The tokens saved to the cache for 5 minutes for one model.",
+        "model_cache_write_1h": "The tokens saved to the cache for 1 hour for one model."
+      }
     }
   },
   "relationships": [
+    { "from": "prompt", "relation": "leads_to", "to": "response", "count": "any number" },
+    { "from": "response", "relation": "makes", "to": "tool_call", "count": "any number" },
+    { "from": "response", "relation": "answers", "to": "request", "count": "exactly one" },
     { "from": "response", "relation": "written_by", "to": "model", "count": "exactly one" },
     { "from": "response", "relation": "has", "to": "token_usage", "count": "exactly one" }
   ]

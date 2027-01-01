@@ -6,5 +6,6 @@ pub mod draft;
 mod lines;
 pub mod names;
 pub mod schema;
+pub mod semantic;
 pub mod shape;
 pub mod versions;

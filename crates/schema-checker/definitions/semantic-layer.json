@@ -1,7 +1,7 @@
 {
   "metrics": {
     "session_cost": {
-      "definition": "What a session cost in US dollars. Each response is counted once, and each kind of token is multiplied by its model's price.",
+      "definition": "What a session would have cost in US dollars at API rates. Each response is counted once, and each kind of token is multiplied by its model's price. If something in adjusted_by is missing, the normal price applies.",
       "needs": [
         "response.id",
         "model.name",
@@ -10,6 +10,110 @@
         "token_usage.cache_read",
         "token_usage.cache_write_5m",
         "token_usage.cache_write_1h"
+      ],
+      "adjusted_by": [
+        "response.speed",
+        "response.region",
+        "response.web_searches"
+      ]
+    },
+    "session_time": {
+      "definition": "How long the model spent on a session's responses. Each one is measured from when its request was sent to when its last record was saved, and they are added up. Running tools and waiting for the person aren't included. Responses that ran at the same time are each counted in full.",
+      "needs": [
+        "response.id",
+        "request.sent_at",
+        "response.saved_at"
+      ]
+    },
+    "prompt_cost": {
+      "definition": "What one prompt would have cost in US dollars at API rates: session_cost, but only for the responses that prompt led to, including those of subagents it started.",
+      "needs": [
+        "prompt.sent_at",
+        "tool_call.id",
+        "response.id",
+        "model.name",
+        "token_usage.input",
+        "token_usage.output",
+        "token_usage.cache_read",
+        "token_usage.cache_write_5m",
+        "token_usage.cache_write_1h"
+      ],
+      "adjusted_by": [
+        "prompt.is_automatic",
+        "response.speed",
+        "response.region",
+        "response.web_searches"
+      ]
+    },
+    "prompt_time": {
+      "definition": "How long the model spent on one prompt: session_time, but only for the responses that prompt led to, including those of subagents it started. prompt.sent_at shows where each prompt begins in the log, and is never the start of the measurement.",
+      "needs": [
+        "prompt.sent_at",
+        "tool_call.id",
+        "response.id",
+        "request.sent_at",
+        "response.saved_at"
+      ],
+      "adjusted_by": [
+        "prompt.is_automatic"
+      ]
+    },
+    "session_tool_time": {
+      "definition": "How long tools ran: from when each tool call started to when it ended. Where several ran at once, that time counts once.",
+      "needs": [
+        "tool_call.id",
+        "tool_call.started_at",
+        "tool_call.ended_at"
+      ],
+      "limitations": [
+        "Tool calls with no start time are left out, so show it as \"at least\".",
+        "The agent's own total for tools has only been compared on a few calls, and didn't match closely."
+      ]
+    },
+    "prompt_tool_time": {
+      "definition": "session_tool_time, but only for the tool calls made for one prompt, including those of subagents it started.",
+      "needs": [
+        "prompt.sent_at",
+        "tool_call.id",
+        "tool_call.started_at",
+        "tool_call.ended_at"
+      ],
+      "limitations": [
+        "The same as session_tool_time."
+      ]
+    },
+    "session_waiting_time": {
+      "definition": "How long it was the person's turn: from the last response or tool result to the next prompt, and from when a tool call was ready to when it started. Time when any response or tool was running is taken out.",
+      "needs": [
+        "prompt.sent_at",
+        "response.saved_at",
+        "request.sent_at",
+        "tool_call.id",
+        "tool_call.started_at",
+        "tool_call.ended_at"
+      ],
+      "adjusted_by": [
+        "prompt.is_automatic"
+      ],
+      "limitations": [
+        "It includes reading, typing, approving and being away, which can't be told apart. Show it as \"about\", and never add it to the time spent on responses or tools.",
+        "A tool call may be held up by something other than the person, such as a tool whose own start isn't known. That time is wrongly counted here.",
+        "The time after the last response of a session isn't included, because nothing ends it."
+      ]
+    },
+    "agent_figure_check": {
+      "definition": "How far session_cost and session_time are from the agent's own figures, for only the responses those figures cover.",
+      "needs": [
+        "response.saved_at",
+        "agent_figure.counted_from",
+        "agent_figure.cost",
+        "agent_figure.response_time",
+        "agent_figure.model_cost",
+        "agent_figure.model_input",
+        "agent_figure.model_output",
+        "agent_figure.model_cache_read",
+        "agent_figure.model_cache_write_5m",
+        "agent_figure.model_cache_write_1h"
       ]
     }
   }

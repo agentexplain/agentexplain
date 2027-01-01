@@ -29,7 +29,9 @@ fn every_name_in_the_definitions_exists() {
     }
 
     for (metric, definition) in semantic_layer["metrics"].as_object().unwrap() {
-        for concept in definition["needs"].as_array().unwrap() {
+        let needs = definition["needs"].as_array().unwrap();
+        let adjusted_by = definition["adjusted_by"].as_array().into_iter().flatten();
+        for concept in needs.iter().chain(adjusted_by) {
             let places = &mapping["mappings"][concept.as_str().unwrap()];
             assert!(
                 places.is_array(),
