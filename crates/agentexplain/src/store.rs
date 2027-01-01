@@ -23,7 +23,7 @@ const CREATE_TABLES: &str = include_str!("../database/tables.sql");
 const CREATE_VIEWS: &str = include_str!("../database/views.sql");
 
 /// The optimized build is the one made with `--release`.
-const BUILD: &str = if cfg!(debug_assertions) {
+pub const BUILD: &str = if cfg!(debug_assertions) {
     "normal"
 } else {
     "optimized"
@@ -59,30 +59,38 @@ pub struct LogRead<'a> {
 
 pub struct Store {
     connection: Connection,
+    path: PathBuf,
 }
 
 impl Store {
     /// Opens the database, and creates it the first time.
     pub fn open() -> Result<Store, Box<dyn Error>> {
         let path = database_path()?;
-        let is_new = !path.exists();
         if let Some(folder) = path.parent() {
             fs::create_dir_all(folder)?;
         }
-        let store = Store::prepare(Connection::open(&path)?)?;
-        if is_new {
-            eprintln!(
-                "\nagentexplain is ready to remember.\n\n\
-                 What it saves from your sessions lives in one file, on your machine:\n\
-                 {}\n\n\
-                 It's yours. Nothing leaves without your say-so.\n",
-                path.display()
-            );
-        }
-        Ok(store)
+        Store::prepare(Connection::open(&path)?, path)
     }
 
-    fn prepare(mut connection: Connection) -> Result<Store, Box<dyn Error>> {
+    /// Shown once, when the first run is saved.
+    pub fn welcome(&self) -> String {
+        format!(
+            "\nagentexplain is ready to remember.\n\n\
+             What it saves from your sessions lives in one file, on your machine:\n\
+             {}\n\n\
+             It's yours. Nothing leaves without your say-so.\n",
+            self.path.display()
+        )
+    }
+
+    pub fn has_no_runs(&self) -> Result<bool, Box<dyn Error>> {
+        let count: i64 = self
+            .connection
+            .query_row("SELECT COUNT(*) FROM fact_run", [], |row| row.get(0))?;
+        Ok(count == 0)
+    }
+
+    fn prepare(mut connection: Connection, path: PathBuf) -> Result<Store, Box<dyn Error>> {
         connection.pragma_update(None, "foreign_keys", true)?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
         if version > DATABASE_VERSION {
@@ -95,7 +103,7 @@ impl Store {
             transaction.pragma_update(None, "user_version", DATABASE_VERSION)?;
             transaction.commit()?;
         }
-        Ok(Store { connection })
+        Ok(Store { connection, path })
     }
 
     /// Saves the run and every log it read, or nothing if any part fails.
@@ -136,8 +144,7 @@ impl Store {
         Ok(run_id)
     }
 
-    /// For each log, what is already saved about it, if this version of the
-    /// program was the last to check it.
+    /// For each log, what is already saved about it, if it was checked before.
     pub fn saved(
         &self,
         agent: &str,
@@ -149,14 +156,13 @@ impl Store {
             "SELECT l.agent_log_key, f.read_from_byte, f.read_to_byte, f.resume_byte, f.sha256,
                     f.file_size_bytes = ?3
                     AND f.file_modified_at = strftime('%Y-%m-%dT%H:%M:%SZ', ?4, 'unixepoch'),
-                    s.agent_session_id
+                    s.agent_session_id, r.app_version = ?5
              FROM fact_log_read f
              JOIN dim_agent_log l ON l.agent_log_key = f.agent_log_key
              JOIN dim_agent a     ON a.agent_key = l.agent_key
              JOIN runs r          ON r.run_id = f.run_id
              LEFT JOIN dim_session s ON s.session_key = f.session_key
              WHERE a.agent_name = ?1 AND l.file_path = ?2
-               AND r.app_version = ?5
                AND f.run_id = (
                    SELECT MAX(checked.run_id)
                    FROM fact_log_read checked
@@ -191,17 +197,18 @@ impl Store {
                 ..Shape::default()
             };
             shapes.insert(log_key, shape);
-            log_keys.push(Some((log_key, is_unchanged, place)));
+            log_keys.push(Some((log_key, row.get(7)?, is_unchanged, place)));
         }
         if !shapes.is_empty() {
             self.load_counts(&mut shapes)?;
         }
         let mut saved = Vec::new();
         for log in log_keys {
-            saved.push(log.and_then(|(log_key, is_unchanged, place)| {
+            saved.push(log.and_then(|(log_key, is_current, is_unchanged, place)| {
                 let shape = shapes.remove(&log_key)?;
                 Some(SavedLog {
                     shape,
+                    is_current,
                     is_unchanged,
                     place,
                 })
@@ -524,7 +531,8 @@ mod tests {
 
     #[test]
     fn checking_a_growing_log_again_adds_only_what_is_new() {
-        let mut store = Store::prepare(Connection::open_in_memory().unwrap()).unwrap();
+        let mut store =
+            Store::prepare(Connection::open_in_memory().unwrap(), PathBuf::new()).unwrap();
         let first = r#"{"type":"user","version":"1.0"}
 {"type":"mode"}"#;
         // The new line shows that "mode" could be from either version.

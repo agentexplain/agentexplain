@@ -1,9 +1,12 @@
 //! Turns results into the text that gets printed.
 
+use std::path::Path;
+
 use schema_checker::shape::{Group, GroupKey, Shape};
 use schema_checker::versions::label;
 
 use crate::reading::Reading;
+use crate::store::BUILD;
 
 pub fn shape_report(shape: &Shape) -> String {
     let mut report = String::new();
@@ -27,31 +30,79 @@ pub fn shape_report(shape: &Shape) -> String {
     report
 }
 
-/// `read` is what was read in this run, and `skipped` is how many logs weren't.
-pub fn draft_report(read: &[&Reading], skipped: usize, changes: &[String]) -> String {
-    let records: usize = read.iter().map(|log| log.raw.record_count()).sum();
-    let unreadable: usize = read.iter().map(|log| log.raw.unreadable_count()).sum();
-    let continued = read.iter().filter(|log| log.place.from > 0).count();
+/// What `draft-schema` did and found.
+pub struct DraftRun<'a> {
+    pub read: &'a [&'a Reading],
+    pub skipped: usize,
+    /// Every difference from the approved schema.
+    pub changes: &'a [String],
+    /// The ones that weren't there last time.
+    pub new_changes: &'a [String],
+}
 
-    let mut report = format!("Read {} logs, {records} records\n", read.len());
+/// Lists the changes first, so the summary is what stays on screen.
+pub fn draft_report(run: &DraftRun, list_all: bool) -> String {
+    let (title, listed) = if list_all {
+        ("All changes waiting for approval:", run.changes)
+    } else {
+        ("New since the last run:", run.new_changes)
+    };
+    let mut report = String::new();
+    if !listed.is_empty() {
+        report.push_str(&format!("{title}\n"));
+        for change in listed {
+            report.push_str(&format!("  {change}\n"));
+        }
+        report.push('\n');
+    }
+
+    let records: usize = run.read.iter().map(|log| log.raw.record_count()).sum();
+    let unreadable: usize = run.read.iter().map(|log| log.raw.unreadable_count()).sum();
+    let continued = run.read.iter().filter(|log| log.place.from > 0).count();
+    report.push_str(&format!(
+        "Read {} logs, {records} records\n",
+        run.read.len()
+    ));
     if continued > 0 {
         report.push_str(&format!("Read only the new part of {continued} logs\n"));
     }
-    if skipped > 0 {
-        report.push_str(&format!("Skipped {skipped} logs that haven't changed\n"));
+    if run.skipped > 0 {
+        report.push_str(&format!(
+            "Skipped {} logs that haven't changed\n",
+            run.skipped
+        ));
     }
     if unreadable > 0 {
         report.push_str(&format!("Skipped {unreadable} unreadable lines\n"));
     }
-    if changes.is_empty() {
-        report.push_str("No changes to the schema\n");
-    } else {
-        report.push_str(&format!("{} changes to the schema:\n", changes.len()));
-    }
-    for change in changes {
-        report.push_str(&format!("  {change}\n"));
+    let new = match run.new_changes.len() {
+        0 => "none".to_string(),
+        count => count.to_string(),
+    };
+    match run.changes.len() {
+        0 => report.push_str("No changes waiting for approval\n"),
+        count => report.push_str(&format!(
+            "{count} changes waiting for approval, {new} of them new\n"
+        )),
     }
     report
+}
+
+/// The commands for seeing and approving changes. They are run from the source
+/// code, because that is where the approved schema is.
+pub fn next_commands(folder: &Path, schema_file: &str) -> String {
+    let release = if BUILD == "optimized" {
+        "--release "
+    } else {
+        ""
+    };
+    let command = format!(
+        "cargo run {release}--bin agentexplain -- draft-schema \"{}\"",
+        folder.display()
+    );
+    format!(
+        "\nTo see them all:\n  {command} --all\n\nTo approve them all:\n  {command} --approve {schema_file}\n"
+    )
 }
 
 fn group_report(key: &GroupKey, group: &Group) -> String {

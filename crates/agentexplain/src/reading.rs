@@ -8,6 +8,9 @@ use sha2::{Digest, Sha256};
 /// What the database has about a log from the last time it was checked.
 pub struct SavedLog {
     pub shape: Shape,
+    /// Whether this version of the program saved it. If not, the log has to be
+    /// read in full, in case more is collected now.
+    pub is_current: bool,
     /// Whether the file's size and modified time are still the same.
     pub is_unchanged: bool,
     pub place: Place,
