@@ -1,0 +1,52 @@
+{
+  "provider": "anthropic",
+  "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+  "checked_on": "2027-01-01",
+  "unit": "US dollars per million tokens",
+  "note": "Claude API list prices. Someone on a subscription plan doesn't pay these.",
+  "models": {
+    "claude-fable-5-2":   { "input": 8,    "output": 40,   "cache_read": 0.20, "cache_write_5m": 10,    "cache_write_1h": 16 },
+    "claude-mythos-5-2":  { "input": 8,    "output": 40,   "cache_read": 0.20, "cache_write_5m": 10,    "cache_write_1h": 16 },
+    "claude-fable-5-1":   { "input": 10,   "output": 50,   "cache_read": 0.25, "cache_write_5m": 12.50, "cache_write_1h": 20 },
+    "claude-mythos-5-1":  { "input": 10,   "output": 50,   "cache_read": 0.25, "cache_write_5m": 12.50, "cache_write_1h": 20 },
+    "claude-fable-5":     { "input": 10,   "output": 50,   "cache_read": 1,    "cache_write_5m": 12.50, "cache_write_1h": 20 },
+    "claude-mythos-5":    { "input": 10,   "output": 50,   "cache_read": 1,    "cache_write_5m": 12.50, "cache_write_1h": 20 },
+    "claude-opus-5-6":    { "input": 4,    "output": 20,   "cache_read": 0.20, "cache_write_5m": 5,     "cache_write_1h": 8 },
+    "claude-opus-5-5":    { "input": 4,    "output": 20,   "cache_read": 0.20, "cache_write_5m": 5,     "cache_write_1h": 8 },
+    "claude-opus-5":      { "input": 5,    "output": 25,   "cache_read": 0.50, "cache_write_5m": 6.25,  "cache_write_1h": 10 },
+    "claude-opus-4-8":    { "input": 5,    "output": 25,   "cache_read": 0.50, "cache_write_5m": 6.25,  "cache_write_1h": 10 },
+    "claude-opus-4-7":    { "input": 5,    "output": 25,   "cache_read": 0.50, "cache_write_5m": 6.25,  "cache_write_1h": 10 },
+    "claude-opus-4-6":    { "input": 5,    "output": 25,   "cache_read": 0.50, "cache_write_5m": 6.25,  "cache_write_1h": 10 },
+    "claude-opus-4-5":    { "input": 5,    "output": 25,   "cache_read": 0.50, "cache_write_5m": 6.25,  "cache_write_1h": 10, "also_named": ["claude-opus-4-5-20251101"] },
+    "claude-opus-4-1":    { "input": 15,   "output": 75,   "cache_read": 1.50, "cache_write_5m": 18.75, "cache_write_1h": 30, "also_named": ["claude-opus-4-1-20250805"] },
+    "claude-opus-4":      { "input": 15,   "output": 75,   "cache_read": 1.50, "cache_write_5m": 18.75, "cache_write_1h": 30, "also_named": ["claude-opus-4-20250514"] },
+    "claude-sonnet-5-6":  { "input": 2,    "output": 10,   "cache_read": 0.10, "cache_write_5m": 2.50,  "cache_write_1h": 4 },
+    "claude-sonnet-5-5":  { "input": 2,    "output": 10,   "cache_read": 0.10, "cache_write_5m": 2.50,  "cache_write_1h": 4 },
+    "claude-sonnet-5":    { "input": 2,    "output": 10,   "cache_read": 0.20, "cache_write_5m": 2.50,  "cache_write_1h": 4 },
+    "claude-sonnet-4-6":  { "input": 3,    "output": 15,   "cache_read": 0.30, "cache_write_5m": 3.75,  "cache_write_1h": 6 },
+    "claude-sonnet-4-5":  { "input": 3,    "output": 15,   "cache_read": 0.30, "cache_write_5m": 3.75,  "cache_write_1h": 6, "also_named": ["claude-sonnet-4-5-20250929"] },
+    "claude-sonnet-4":    { "input": 3,    "output": 15,   "cache_read": 0.30, "cache_write_5m": 3.75,  "cache_write_1h": 6, "also_named": ["claude-sonnet-4-20250514"] },
+    "claude-haiku-5-5":   { "input": 0.10, "output": 0.50, "cache_read": 0.01, "cache_write_5m": 0.125, "cache_write_1h": 0.20,
+                            "long_prompt": { "over_input_tokens": 100000, "input": 0.50, "output": 2.50, "cache_read": 0.05, "cache_write_5m": 0.625, "cache_write_1h": 1 } },
+    "claude-haiku-4-5":   { "input": 1,    "output": 5,    "cache_read": 0.10, "cache_write_5m": 1.25,  "cache_write_1h": 2, "also_named": ["claude-haiku-4-5-20251001"] }
+  },
+  "long_prompt_note": "A request whose prompt is over the threshold pays the higher prices for all its tokens. The prompt counts all input tokens, including cache reads and cache writes.",
+  "fast_mode": {
+    "note": "Used when the response's usage says speed is fast. Cache prices scale from the fast input price with the model's usual cache multipliers.",
+    "models": {
+      "claude-fable-5-2":  { "input": 16, "output": 80 },
+      "claude-mythos-5-2": { "input": 16, "output": 80 },
+      "claude-opus-5-6":   { "input": 8,  "output": 40 },
+      "claude-opus-5-5":   { "input": 8,  "output": 40 },
+      "claude-opus-5":     { "input": 10, "output": 50 }
+    }
+  },
+  "us_inference": {
+    "note": "Used when the response's usage says inference_geo is us. Multiplies every token price, on Claude 4.6 and later models.",
+    "multiplier": 1.1
+  },
+  "web_search": {
+    "note": "Charged per search, on top of tokens. Web fetch has no extra charge.",
+    "dollars_per_1000_searches": 10
+  }
+}

@@ -89,12 +89,7 @@ fn read_from_queue(queue: &Mutex<Vec<WaitingLog>>) -> io::Result<()> {
 pub fn read_all(log: impl Read) -> io::Result<Reading> {
     let mut log = HashingReader::new(log);
     let raw = read_log(BufReader::new(&mut log))?;
-    let place = Place {
-        from: 0,
-        to: log.count,
-        resume: raw.last_version_at(),
-        sha256: log.sha256(),
-    };
+    let place = log.place(0, raw.last_version_at());
     Ok(Reading {
         raw,
         place,
@@ -127,12 +122,8 @@ fn read_rest(log: impl Read, last: &Place) -> io::Result<Option<Reading>> {
 
     let already_saved = read_log(overlap.as_slice())?;
     let raw = read_log(BufReader::new(overlap.as_slice().chain(&mut log)))?;
-    let place = Place {
-        from,
-        to: log.count,
-        resume: raw.last_version_at().map(|position| from + position),
-        sha256: log.sha256(),
-    };
+    let resume = raw.last_version_at().map(|position| from + position);
+    let place = log.place(from, resume);
     Ok(Some(Reading {
         raw,
         place,
@@ -141,18 +132,28 @@ fn read_rest(log: impl Read, last: &Place) -> io::Result<Option<Reading>> {
 }
 
 /// Hashes everything that is read through it.
-struct HashingReader<R> {
+pub struct HashingReader<R> {
     inner: R,
     hasher: Sha256,
     count: u64,
 }
 
 impl<R: Read> HashingReader<R> {
-    fn new(inner: R) -> HashingReader<R> {
+    pub fn new(inner: R) -> HashingReader<R> {
         HashingReader {
             inner,
             hasher: Sha256::new(),
             count: 0,
+        }
+    }
+
+    /// Which part was read: from the byte given, up to where reading stopped.
+    pub fn place(&self, from: u64, resume: Option<u64>) -> Place {
+        Place {
+            from,
+            to: self.count,
+            resume,
+            sha256: self.sha256(),
         }
     }
 

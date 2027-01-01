@@ -1,22 +1,30 @@
 //! The `agentexplain` command.
 
+mod claude_code;
+mod cost_report;
+mod local_time;
+mod pricing;
 mod reading;
 mod report;
+mod session;
 mod store;
+mod timeline;
 mod timing;
 
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use reading::{Reading, SavedLog, WaitingLog, read_all, read_together};
+use cost_report::Extras;
+use reading::{HashingReader, Reading, SavedLog, WaitingLog, read_all, read_together};
 use report::DraftRun;
 use schema_checker::draft::{approved_data_names, describe_changes, draft_schema};
 use schema_checker::names::{Names, find_data_names};
 use schema_checker::schema::{self, Schema};
+use schema_checker::semantic;
 use schema_checker::shape::{RawShape, Shape};
 use store::{Approved, FileDetails, LogRead, Store};
 use timing::Timing;
@@ -40,6 +48,17 @@ enum Command {
     Shape {
         /// The session log to read (a .jsonl file)
         path: PathBuf,
+    },
+    /// Show what a session would have cost at API rates, and how long its responses took
+    Analyze {
+        /// The session to read (a .jsonl file)
+        path: PathBuf,
+        /// Also list every prompt, with its time and cost
+        #[arg(long)]
+        details: bool,
+        /// Also compare with the cost and time Claude Code saved, where it saved them
+        #[arg(long)]
+        compare: bool,
     },
     /// Compare a folder of logs with the approved schema and draft an update
     DraftSchema {
@@ -71,6 +90,11 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Shape { path } => show_shape(&path, timing),
+        Command::Analyze {
+            path,
+            details,
+            compare,
+        } => show_cost(&path, &Extras { details, compare }, timing),
         Command::DraftSchema { folder, options } => show_draft(&folder, &options, timing),
     };
     match result {
@@ -100,6 +124,62 @@ fn show_shape(path: &Path, mut timing: Timing) -> Result<(), Box<dyn Error>> {
         place: &reading.place,
     };
     save_run(&mut Store::open()?, "shape", &[log], None, timing)
+}
+
+fn show_cost(path: &Path, extras: &Extras, mut timing: Timing) -> Result<(), Box<dyn Error>> {
+    let prices = pricing::anthropic()?;
+    let inputs = semantic::claude_code(&claude_code::METRICS)?;
+    let path = fs::canonicalize(path)?;
+    let subagents = claude_code::subagent_folder(&path);
+    let mut logs = vec![path];
+    if subagents.is_dir() {
+        logs.extend(find_logs(&subagents)?);
+    }
+    timing.end_step("get ready");
+
+    let mut usages = Vec::new();
+    let mut details = Vec::new();
+    for (position, path) in logs.iter().enumerate() {
+        let file = FileDetails::of(path)?;
+        let mut log = HashingReader::new(File::open(path)?);
+        let mut usage = claude_code::read_usage(BufReader::new(&mut log), &inputs)?;
+        if position > 0 {
+            usage.started_by = claude_code::started_by(path);
+        }
+        // The database keeps which log was read, but no keys or costs from it.
+        let shape = Shape {
+            session_id: usage.session_id.clone(),
+            ..Shape::default()
+        };
+        details.push((file, shape, log.place(0, None)));
+        usages.push(usage);
+    }
+    session::link_subagents(&mut usages);
+    timing.end_step("read the logs");
+    let sent_at: Vec<u64> = usages[0]
+        .prompts
+        .iter()
+        .map(|prompt| prompt.sent_at)
+        .collect();
+    let sent = local_time::local_times(&sent_at)?;
+    print!(
+        "{}",
+        cost_report::cost_report(&usages, &sent, &prices, extras)
+    );
+    timing.end_step("print the report");
+
+    let mut logs_read = Vec::new();
+    for ((path, usage), (file, shape, place)) in logs.iter().zip(&usages).zip(&details) {
+        logs_read.push(LogRead {
+            agent: AGENT,
+            path,
+            file,
+            shape,
+            lines_read: usage.line_count,
+            place,
+        });
+    }
+    save_run(&mut Store::open()?, "analyze", &logs_read, None, timing)
 }
 
 fn show_draft(

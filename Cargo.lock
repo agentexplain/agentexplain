@@ -9,6 +9,8 @@ dependencies = [
  "clap",
  "rusqlite",
  "schema-checker",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 
